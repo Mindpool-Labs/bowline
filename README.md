@@ -83,7 +83,7 @@ Start with the synthetic [routing v2 example](examples/enforcement/routing-v2.ya
 
 ## Status
 
-v0.1.0-dev, licensed Apache-2.0. Repository verification covers the runtime, bounded evidence path,
+v0.1.0, licensed Apache-2.0. Repository verification covers the runtime, bounded evidence path,
 integrity-aware report, and single-replica deployment. Shadow remains the
 default; optional controlled enforcement is
 explicit, evidence-bound, and limited to exact Chat/Responses routes. Missing, invalid, or
@@ -194,6 +194,7 @@ for the exact authority, fallback, and safe-start contract.
   structural validation of the synthetic killed example without endpoint contact.
 - [`docs/bench.md`](docs/bench.md) - latency bench method and current localhost result.
 - [`examples/ollama/`](examples/ollama/) - shadow-run against a local Ollama server (native and Docker).
+- [`specs/00-unified-architecture.md`](specs/00-unified-architecture.md) - target v0.2+ unified architecture and specifications (including the content-free Tack System 1 signal boundary; not yet shipped).
 
 ## Behavior boundaries
 
