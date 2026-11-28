@@ -25,15 +25,17 @@ use bowline_core::config::{
 };
 use bowline_core::ledger::{RoutingDecisionSourceV3, RoutingUnavailableCauseV3};
 use bowline_core::routing::{
-    select_stage_cache_aware_after_pruning, task_reference, PrunedRoutingHistory, RoutingReason,
-    RoutingSelection, RoutingSignal, RoutingStep, RoutingTarget, StageRoutingProfile,
-    MAX_RECENT_WINDOW,
+    recent_window_steps, select_stage_cache_aware_after_pruning, task_reference,
+    PrunedRoutingHistory, RoutingReason, RoutingSelection, RoutingSignal, RoutingStep,
+    RoutingTarget, StageRoutingProfile, MAX_RECENT_WINDOW,
 };
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::advisory_observe::RecentWindowSummary;
 
 pub const DEFAULT_MAX_ACTIVE_TASKS: usize = 1_024;
 pub const MAX_ACTIVE_TASKS: usize = 16_384;
@@ -147,6 +149,9 @@ pub struct RoutingStoredDecision {
     pub state_digest: String,
     pub decision_digest: String,
     pub replayed: bool,
+    /// Class counts over the exact steps the threshold selection read, the current step
+    /// included. `None` on a replay, which runs no selection.
+    pub recent_window: Option<RecentWindowSummary>,
     /// The in-memory lifetime of the task entry that holds this step. Eviction ends a lifetime,
     /// so a confirmation for an evicted task never matches the task that replaces it.
     lifetime_id: u64,
@@ -641,6 +646,7 @@ impl RoutingStateStore {
                         state_digest: prior.state_digest.clone(),
                         decision_digest: prior.decision_digest.clone(),
                         replayed: true,
+                        recent_window: None,
                         lifetime_id: task.lifetime_id,
                     };
                     touch(&mut data, &task_ref, now);
@@ -687,6 +693,10 @@ impl RoutingStateStore {
             prior_candidate_dispatched,
         )
         .map_err(|_| RoutingStateError::Invalid)?;
+        let recent_window = RecentWindowSummary::from_steps(
+            recent_window_steps(profile, &prior_steps, &current)
+                .map(|step| step.signals.as_slice()),
+        );
         let RoutingSelection { target, reason } =
             if fresh_start && selection.target == RoutingTarget::Efficient {
                 RoutingSelection {
@@ -836,6 +846,7 @@ impl RoutingStateStore {
             state_digest,
             decision_digest,
             replayed: false,
+            recent_window: Some(recent_window),
             lifetime_id,
         })
     }
@@ -2681,6 +2692,47 @@ mod tests {
         haystack
             .windows(needle.len())
             .any(|window| window == needle)
+    }
+
+    #[test]
+    fn a_fresh_decision_reports_the_selection_window_and_a_replay_reports_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        let profile = profile();
+        let steps: [&[RoutingSignal]; 5] = [
+            &[RoutingSignal::ToolError],
+            &[RoutingSignal::Write],
+            &[RoutingSignal::Exploration, RoutingSignal::Write],
+            &[RoutingSignal::TestPassed],
+            &[RoutingSignal::NoProgress],
+        ];
+        let mut windows = Vec::new();
+        for (index, signals) in steps.iter().enumerate() {
+            let decision =
+                decide_context(&store, "task", index as u64 + 1, &profile, signals, None).unwrap();
+            windows.push(decision.recent_window.unwrap());
+        }
+        let window = |count, progress, error, exploration, no_progress| RecentWindowSummary {
+            window_steps: count,
+            progress_steps: progress,
+            error_steps: error,
+            exploration_steps: exploration,
+            no_progress_steps: no_progress,
+        };
+        // `recent_window` is 4, so step 5 no longer counts the tool error of step 1.
+        assert_eq!(
+            windows,
+            [
+                window(1, 0, 1, 0, 0),
+                window(2, 1, 1, 0, 0),
+                window(3, 2, 1, 1, 0),
+                window(4, 3, 1, 1, 0),
+                window(4, 3, 0, 1, 1),
+            ]
+        );
+        let replay = decide_context(&store, "task", 5, &profile, steps[4], None).unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.recent_window, None);
     }
 
     #[test]

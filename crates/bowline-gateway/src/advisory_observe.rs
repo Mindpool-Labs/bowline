@@ -19,7 +19,7 @@ use bowline_core::{
     advisory_observe::{
         AdvisoryConfidenceThresholds, AdvisoryObserveConfig, AdvisoryObserveProtocol,
     },
-    routing::{RoutingSignal, RoutingTarget},
+    routing::{RoutingSignal, RoutingStepClasses, RoutingTarget},
 };
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,29 @@ pub struct RecentWindowSummary {
     pub error_steps: u32,
     pub exploration_steps: u32,
     pub no_progress_steps: u32,
+}
+
+impl RecentWindowSummary {
+    /// Counts steps per routing threshold class, oldest first. Each class counts at most once
+    /// per step, exactly as the deterministic selection counts it.
+    pub fn from_steps<'a>(steps: impl IntoIterator<Item = &'a [RoutingSignal]>) -> Self {
+        let mut summary = Self::default();
+        for signals in steps {
+            let classes = RoutingStepClasses::of(signals);
+            summary.window_steps = summary.window_steps.saturating_add(1);
+            summary.progress_steps = summary
+                .progress_steps
+                .saturating_add(u32::from(classes.progress));
+            summary.error_steps = summary.error_steps.saturating_add(u32::from(classes.error));
+            summary.exploration_steps = summary
+                .exploration_steps
+                .saturating_add(u32::from(classes.exploration));
+            summary.no_progress_steps = summary
+                .no_progress_steps
+                .saturating_add(u32::from(classes.no_progress));
+        }
+        summary
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -874,6 +897,30 @@ mod tests {
                     "stage": {"minimum_top_probability": 0.9, "minimum_margin": 0.25},
                 },
             })
+        );
+    }
+
+    #[test]
+    fn recent_window_summary_counts_steps_per_class() {
+        let steps: [&[RoutingSignal]; 4] = [
+            &[RoutingSignal::Write, RoutingSignal::Write],
+            &[RoutingSignal::TestFailed, RoutingSignal::ToolError],
+            &[RoutingSignal::Exploration, RoutingSignal::TestPassed],
+            &[RoutingSignal::CriticalError],
+        ];
+        assert_eq!(
+            RecentWindowSummary::from_steps(steps),
+            RecentWindowSummary {
+                window_steps: 4,
+                progress_steps: 2,
+                error_steps: 1,
+                exploration_steps: 1,
+                no_progress_steps: 0,
+            }
+        );
+        assert_eq!(
+            RecentWindowSummary::from_steps(std::iter::empty()),
+            RecentWindowSummary::default()
         );
     }
 

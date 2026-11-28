@@ -89,6 +89,7 @@ use crate::{
     },
 };
 use crate::{
+    advisory_observe::AdvisoryObserveAdapter,
     routing_api::RoutingApiState,
     routing_state::{RoutingStateLimits, RoutingStateStore},
     switchyard_observe::SwitchyardObserveAdapter,
@@ -320,6 +321,8 @@ struct EnforcementRuntime {
     /// in this configuration uses routing, so a retry never attempts to open anything.
     routing_open: Option<(std::path::PathBuf, RoutingStateLimits)>,
     switchyard_observe: Option<Arc<SwitchyardObserveAdapter>>,
+    /// Observe-only. Its proposals reach telemetry and nothing else.
+    advisory_observe: Option<AdvisoryObserveAdapter>,
 }
 
 /// The routing store and its current unavailable cause, mutated only by a successful or failed
@@ -940,6 +943,10 @@ async fn public_enforcement_health(runtime: &EnforcementRuntime) -> PublicEnforc
             .switchyard_observe
             .as_ref()
             .map(|adapter| adapter.health()),
+        advisory_observe: runtime
+            .advisory_observe
+            .as_ref()
+            .map(AdvisoryObserveAdapter::health),
     }
 }
 
@@ -1520,6 +1527,7 @@ async fn controlled_enforcement_response(
     let mut candidate_dispatch_mark = None;
     if let Some(profile) = runtime.validated.routing_profile_for_route(&route.route_id) {
         let (routing_store, routing_startup_unavailable) = runtime.routing_snapshot();
+        let mut advisory_window = None;
         let selected = match (routing_metadata, routing_store.as_ref()) {
             (RoutingMetadataResolution::Valid(metadata), Some(store)) => {
                 let Some(route_digest) = runtime.validated.route_digest(&route.route_id) else {
@@ -1555,6 +1563,8 @@ async fn controlled_enforcement_response(
         };
         match selected {
             Ok(decision) => {
+                // A replayed step repeats a decision the observer already received.
+                advisory_window = decision.recent_window.filter(|_| !decision.replayed);
                 routing = Some(bowline_core::ledger::AuthorityRoutingBindingV3::Decision {
                     routing_decision_digest: decision.decision_digest.clone(),
                     routing_state_digest: decision.state_digest.clone(),
@@ -1595,33 +1605,47 @@ async fn controlled_enforcement_response(
         // The observer receives only a committed routing decision after Bowline has made its
         // final native selection. Unavailable routing has no task/step binding and is never
         // enqueued. Its proposal is never available to authority, planning, or dispatch.
-        if let Some(adapter) = runtime
-            .switchyard_observe
-            .as_ref()
-            .filter(|adapter| adapter.matches_profile(&profile.profile_id))
+        if let (
+            Some(bowline_core::ledger::AuthorityRoutingBindingV3::Decision {
+                task_reference_digest,
+                step_id,
+                ..
+            }),
+            RoutingMetadataResolution::Valid(metadata),
+        ) = (routing.as_ref(), routing_metadata)
         {
             let protocol = match protocol {
                 AuthorityProtocol::ChatCompletions => "chat-completions",
                 AuthorityProtocol::Responses => "responses",
                 AuthorityProtocol::Embeddings => "embeddings",
             };
-            if let Some(bowline_core::ledger::AuthorityRoutingBindingV3::Decision {
-                task_reference_digest,
-                step_id,
-                ..
-            }) = routing.as_ref()
+            if let Some(adapter) = runtime
+                .switchyard_observe
+                .as_ref()
+                .filter(|adapter| adapter.matches_profile(&profile.profile_id))
             {
-                let signals = match routing_metadata {
-                    RoutingMetadataResolution::Valid(metadata) => metadata.signals.clone(),
-                    RoutingMetadataResolution::Unavailable(_) => {
-                        unreachable!("decision requires routing metadata")
-                    }
-                };
                 adapter.observe(
                     task_reference_digest.clone(),
                     protocol,
                     *step_id,
-                    signals,
+                    metadata.signals.clone(),
+                    native_target,
+                );
+            }
+            if let Some((adapter, recent_window)) = runtime
+                .advisory_observe
+                .as_ref()
+                .filter(|adapter| adapter.matches_profile(&profile.profile_id))
+                .zip(advisory_window)
+            {
+                // `task_reference_digest` is the store's keyed `hmac-sha256:` reference, never
+                // the raw task ID. The summary covers the exact window the selection read.
+                adapter.observe(
+                    task_reference_digest.clone(),
+                    protocol,
+                    *step_id,
+                    metadata.signals.clone(),
+                    recent_window,
                     native_target,
                 );
             }
@@ -3201,6 +3225,27 @@ fn load_enforcement_runtime(
         .routes()
         .map(|route| route.route_id.clone())
         .collect::<Vec<_>>();
+    // Built before the authority-v2 directory, the authority writer, the routing state store,
+    // and the listener exist, so a missing credential or an unrouted profile refuses startup
+    // with no authority evidence and no bound listener. The observation writer may exist.
+    let advisory_observe = config
+        .advisory_observe
+        .as_ref()
+        .map(|advisory| {
+            if config.switchyard_observe.is_some() {
+                anyhow::bail!("advisory observe and switchyard observe are mutually exclusive");
+            }
+            if !validated
+                .routes()
+                .filter_map(|route| validated.routing_profile_for_route(&route.route_id))
+                .any(|profile| profile.profile_id == advisory.profile_id)
+            {
+                anyhow::bail!("advisory observe profile is not configured for a routed route");
+            }
+            AdvisoryObserveAdapter::new(advisory)
+        })
+        .transpose()
+        .context("failed to start advisory observe adapter")?;
     let evidence_root = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let mut grants = BTreeMap::new();
     let mut grant_rejections = BTreeMap::new();
@@ -3412,6 +3457,7 @@ fn load_enforcement_runtime(
         }),
         routing_open,
         switchyard_observe,
+        advisory_observe,
     })
 }
 
@@ -3613,6 +3659,7 @@ rules:
             state_backend: None,
             routing: None,
             switchyard_observe: None,
+            advisory_observe: None,
             trusted_proxy_cidrs: vec![],
             runtime: RuntimeConfig::default(),
         };
@@ -3766,6 +3813,7 @@ routes:
             routing: Mutex::new(RoutingRuntimeState::default()),
             routing_open: None,
             switchyard_observe: None,
+            advisory_observe: None,
         });
 
         let health = public_enforcement_health(&runtime).await;
@@ -3852,6 +3900,7 @@ routes:
             state_backend: None,
             routing: None,
             switchyard_observe: None,
+            advisory_observe: None,
             trusted_proxy_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
             runtime: runtime_config,
         };
@@ -4143,6 +4192,7 @@ routes:
             routing: Mutex::new(RoutingRuntimeState::default()),
             routing_open: None,
             switchyard_observe: None,
+            advisory_observe: None,
         });
         let startup_open = public_enforcement_health(&runtime).await;
         assert_eq!(
@@ -4771,6 +4821,7 @@ routes:
                 retention: None,
             }),
             switchyard_observe: None,
+            advisory_observe: None,
             trusted_proxy_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
             runtime: RuntimeConfig::default(),
         };
@@ -4938,6 +4989,7 @@ routes:
             state_backend: None,
             routing: None,
             switchyard_observe: None,
+            advisory_observe: None,
             trusted_proxy_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
             runtime: RuntimeConfig::default(),
         };
@@ -5094,6 +5146,7 @@ routes:
             state_backend: None,
             routing: None,
             switchyard_observe: None,
+            advisory_observe: None,
             trusted_proxy_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
             runtime: RuntimeConfig::default(),
         };

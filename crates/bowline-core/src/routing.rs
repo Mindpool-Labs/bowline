@@ -238,6 +238,34 @@ impl RoutingStep {
     }
 }
 
+/// The threshold classes that one step carries. The recent-window thresholds count steps, so
+/// each class counts at most once per step: counting occurrences would let one step clear a
+/// multi-step threshold. `critical-error` and `context-pressure` act on the current step only
+/// and belong to no class.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoutingStepClasses {
+    pub no_progress: bool,
+    pub error: bool,
+    pub exploration: bool,
+    pub progress: bool,
+}
+
+impl RoutingStepClasses {
+    pub fn of(signals: &[RoutingSignal]) -> Self {
+        let mut classes = Self::default();
+        for signal in signals {
+            match signal {
+                RoutingSignal::NoProgress => classes.no_progress = true,
+                RoutingSignal::ToolError | RoutingSignal::TestFailed => classes.error = true,
+                RoutingSignal::Exploration => classes.exploration = true,
+                RoutingSignal::Write | RoutingSignal::TestPassed => classes.progress = true,
+                RoutingSignal::CriticalError | RoutingSignal::ContextPressure => {}
+            }
+        }
+        classes
+    }
+}
+
 /// Selects using the exact precedence contract. `prior_steps` is ordered oldest to newest and
 /// contains only accepted earlier task steps; the current step is appended before counting.
 ///
@@ -255,6 +283,23 @@ pub fn select_stage(
         });
     }
     select_stage_thresholds(profile, prior_steps, current_step)
+}
+
+/// The steps the threshold selection counts, oldest first: the last `recent_window` steps of the
+/// task, the current step included.
+pub fn recent_window_steps<'a>(
+    profile: &StageRoutingProfile,
+    prior_steps: &'a [RoutingStep],
+    current_step: &'a RoutingStep,
+) -> impl Iterator<Item = &'a RoutingStep> {
+    let start = prior_steps
+        .len()
+        .saturating_add(1)
+        .saturating_sub(profile.recent_window);
+    prior_steps
+        .iter()
+        .chain(std::iter::once(current_step))
+        .skip(start)
 }
 
 /// The threshold precedence alone, without the cache guard.
@@ -285,38 +330,17 @@ fn select_stage_thresholds(
         });
     }
 
-    let start = prior_steps
-        .len()
-        .saturating_add(1)
-        .saturating_sub(profile.recent_window);
-    let recent = prior_steps
-        .iter()
-        .chain(std::iter::once(current_step))
-        .skip(start);
+    let recent = recent_window_steps(profile, prior_steps, current_step);
     let mut no_progress = 0usize;
     let mut errors = 0usize;
     let mut exploration = 0usize;
     let mut progress = 0usize;
     for step in recent {
-        let mut step_no_progress = false;
-        let mut step_errors = false;
-        let mut step_exploration = false;
-        let mut step_progress = false;
-        for signal in &step.signals {
-            match signal {
-                RoutingSignal::NoProgress => step_no_progress = true,
-                RoutingSignal::ToolError | RoutingSignal::TestFailed => step_errors = true,
-                RoutingSignal::Exploration => step_exploration = true,
-                RoutingSignal::Write | RoutingSignal::TestPassed => step_progress = true,
-                RoutingSignal::CriticalError | RoutingSignal::ContextPressure => {}
-            }
-        }
-        // Thresholds are validated against recent_window, which counts steps. Counting
-        // occurrences let one step clear a multi-step threshold.
-        no_progress += usize::from(step_no_progress);
-        errors += usize::from(step_errors);
-        exploration += usize::from(step_exploration);
-        progress += usize::from(step_progress);
+        let classes = RoutingStepClasses::of(&step.signals);
+        no_progress += usize::from(classes.no_progress);
+        errors += usize::from(classes.error);
+        exploration += usize::from(classes.exploration);
+        progress += usize::from(classes.progress);
     }
     let selection = if no_progress > 0 {
         RoutingSelection {
@@ -652,6 +676,38 @@ mod tests {
         let selection = select_stage(&p, &[], &current).expect("selection succeeds");
         assert_eq!(selection.target, RoutingTarget::Capable);
         assert_eq!(selection.reason, RoutingReason::DefaultCapable);
+    }
+
+    #[test]
+    fn step_classes_count_each_class_once_and_skip_current_step_only_signals() {
+        assert_eq!(
+            RoutingStepClasses::of(&[
+                RoutingSignal::Write,
+                RoutingSignal::TestPassed,
+                RoutingSignal::ToolError,
+                RoutingSignal::TestFailed,
+            ]),
+            RoutingStepClasses {
+                no_progress: false,
+                error: true,
+                exploration: false,
+                progress: true,
+            }
+        );
+        assert_eq!(
+            RoutingStepClasses::of(&[RoutingSignal::NoProgress, RoutingSignal::Exploration]),
+            RoutingStepClasses {
+                no_progress: true,
+                error: false,
+                exploration: true,
+                progress: false,
+            }
+        );
+        assert_eq!(
+            RoutingStepClasses::of(&[RoutingSignal::CriticalError, RoutingSignal::ContextPressure]),
+            RoutingStepClasses::default()
+        );
+        assert_eq!(RoutingStepClasses::of(&[]), RoutingStepClasses::default());
     }
 
     #[test]

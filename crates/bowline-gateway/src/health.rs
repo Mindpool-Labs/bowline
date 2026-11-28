@@ -73,6 +73,9 @@ pub struct PublicEnforcementHealth {
     pub routing_configured: bool,
     pub routing: Option<crate::routing_state::RoutingStateHealth>,
     pub switchyard_observe: Option<crate::switchyard_observe::SwitchyardObserveHealth>,
+    /// Observe-only telemetry. Readiness and `degraded` never read it, so an advisory error,
+    /// timeout, or saturated queue cannot change either.
+    pub advisory_observe: Option<crate::advisory_observe::AdvisoryObserveHealth>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -353,6 +356,7 @@ mod tests {
             routing_configured: false,
             routing: None,
             switchyard_observe: None,
+            advisory_observe: None,
         };
         let snapshot = health.controlled_snapshot(&enforcement);
         let json = serde_json::to_string(&snapshot).unwrap();
@@ -405,5 +409,101 @@ mod tests {
         assert_eq!(routing_json["compactions_failed_total"], 1);
         let text = json.to_string();
         assert!(!text.contains("task_ref") && !text.contains("hmac-sha256"));
+    }
+
+    #[test]
+    fn advisory_observe_failures_never_change_readiness_or_degraded() {
+        let temp = tempdir().expect("temporary run directory");
+        let run = Arc::new(
+            RunStore::create(
+                temp.path(),
+                RunDigests {
+                    policy: "sha256:policy".to_string(),
+                    registry: "sha256:registry".to_string(),
+                    attribution: None,
+                    owned_cost: None,
+                    passive_profile: None,
+                    passive_input: None,
+                },
+                RunLimits {
+                    segment_bytes: 1024,
+                    max_segments: 4,
+                },
+            )
+            .unwrap(),
+        );
+        let health = GatewayHealth::new(run, 16);
+        let enforcement = PublicEnforcementHealth {
+            config_valid: true,
+            evidence_valid: true,
+            kill_state: KillReadResult::Armed,
+            route_modes: RouteModeCounts {
+                observe: 1,
+                ..RouteModeCounts::default()
+            },
+            circuits: CircuitCounts::default(),
+            grant_freshness: GrantFreshnessCounts::default(),
+            candidate_admission: CandidateAdmissionHealth::default(),
+            active_fail_closed_routes_on_unavailable_actuators: 0,
+            routing_configured: false,
+            routing: None,
+            switchyard_observe: None,
+            advisory_observe: None,
+        };
+        let baseline = health.controlled_snapshot(&enforcement);
+        assert!(baseline.ready);
+        assert!(!baseline.degraded);
+
+        // Every advisory failure class at once, with nothing agreed or completed cleanly.
+        let failing = crate::advisory_observe::AdvisoryObserveHealth {
+            adapter_version: 1,
+            protocol_kind: "tack-v1",
+            profile_version: 1,
+            config_digest: "sha256:digest".into(),
+            queued: 1,
+            observed: 10,
+            dropped: 2,
+            completed: 9,
+            agreed: 0,
+            native_capable: 10,
+            native_efficient: 0,
+            proposed_capable: 0,
+            proposed_efficient: 0,
+            proposed_uncertain: 0,
+            quality_accepted: 0,
+            quality_unaccepted: 0,
+            timed_out: 1,
+            invalid_proposal: 1,
+            malformed_response: 1,
+            authentication_failed: 1,
+            unavailable: 1,
+            response_overflow: 1,
+            redirect_rejected: 1,
+            queue_saturated: 1,
+            invalid_task_digest: 1,
+            latency_ms_total: 1_000,
+        };
+        let observed = PublicEnforcementHealth {
+            advisory_observe: Some(failing),
+            ..enforcement
+        };
+        let snapshot = health.controlled_snapshot(&observed);
+        assert_eq!(snapshot.ready, baseline.ready);
+        assert_eq!(snapshot.degraded, baseline.degraded);
+        let json = serde_json::to_value(&snapshot).unwrap();
+        let advisory = &json["enforcement"]["advisory_observe"];
+        assert_eq!(advisory["protocol_kind"], "tack-v1");
+        assert_eq!(advisory["queue_saturated"], 1);
+        let text = json.to_string();
+        for forbidden in [
+            "profile_id",
+            "stage-main",
+            "authorization",
+            "Bearer",
+            "task_ref",
+            "hmac-sha256",
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+        }
     }
 }
