@@ -1,0 +1,10 @@
+{
+  "_note": "Synthetic placement API test registry. It contains no credentials.",
+  "feed_version": "placement-test",
+  "entries": [
+    {"id": "local/qwen", "model": "qwen", "location": "local", "attributes": {"class": "owned", "jurisdiction": "local", "retention": "none", "training_use": false, "cloud_act_exposure": false}, "ratings": {"mechanical": 0.9, "heavy-lifting": 0.7, "taste-sensitive": 0.5, "judgment": 0.6, "unclassified": 0.6}},
+    {"id": "vpc/llama", "model": "llama", "location": "vpc", "attributes": {"class": "vpc-open-weights", "jurisdiction": "us", "retention": "none", "training_use": false, "cloud_act_exposure": false}, "price": {"input_per_mtok_usd": 0.5, "output_per_mtok_usd": 1.0}, "ratings": {"mechanical": 0.8, "heavy-lifting": 0.6, "taste-sensitive": 0.5, "judgment": 0.7, "unclassified": 0.6}},
+    {"id": "public/mini", "model": "mini", "location": "us", "attributes": {"class": "public-api", "jurisdiction": "us", "retention": "days30", "training_use": false, "cloud_act_exposure": true}, "price": {"input_per_mtok_usd": 0.1, "output_per_mtok_usd": 0.4}, "ratings": {"mechanical": 0.85, "heavy-lifting": 0.5, "taste-sensitive": 0.4, "judgment": 0.5, "unclassified": 0.5}},
+    {"id": "public/frontier", "model": "frontier", "location": "us", "attributes": {"class": "public-api", "jurisdiction": "us", "retention": "days30", "training_use": false, "cloud_act_exposure": true}, "price": {"input_per_mtok_usd": 3.0, "output_per_mtok_usd": 15.0}, "ratings": {"mechanical": 0.95, "heavy-lifting": 0.9, "taste-sensitive": 0.9, "judgment": 0.92, "unclassified": 0.9}}
+  ]
+}

@@ -1,0 +1,201 @@
+{
+  "_note": "Synthetic reference fixture. An Envoy ext_proc filter and a LiteLLM pre-call hook call POST /v1/placement/decision. A call with a tack object forwards the x-bowline-agent-signals that a Tack triage-ci-v1 pack projected from that category. A call with tack null carries signals that the harness originated. The trusted harness, not Tack, supplies x-bowline-context-tokens. It contains no credentials, prompts, or responses.",
+  "fixture": "bowline-placement-reference-v1",
+  "stage_route_id": "chat-stage",
+  "calls": [
+    {
+      "caller": "envoy-ext-proc",
+      "tack": { "pack": "triage-ci-v1", "category": "test" },
+      "headers": {
+        "x-bowline-task-id": "ci-triage-42",
+        "x-bowline-step-id": "1",
+        "x-bowline-agent-signals": "[\"test-failed\"]",
+        "x-bowline-context-tokens": "12000"
+      },
+      "placement": {
+        "workload": { "route": "/v1/chat/completions", "team": "payments", "environment": "prod" },
+        "protocol": "chat-completions",
+        "est_input_tokens": 12000,
+        "est_output_tokens": 800
+      },
+      "expect": {
+        "task_class": "heavy-lifting",
+        "recommended_supply_id": "local/qwen",
+        "unplaceable_reason": null,
+        "stage_target": "capable",
+        "stage_reason": "default-capable",
+        "selected_supply_id": "public/frontier",
+        "policy_feasible": true
+      }
+    },
+    {
+      "caller": "envoy-ext-proc",
+      "tack": null,
+      "headers": {
+        "x-bowline-task-id": "ci-triage-42",
+        "x-bowline-step-id": "2",
+        "x-bowline-agent-signals": "[\"write\"]",
+        "x-bowline-context-tokens": "12000"
+      },
+      "placement": {
+        "workload": { "route": "/v1/chat/completions", "team": "payments", "environment": "prod" },
+        "protocol": "chat-completions",
+        "est_input_tokens": 12000,
+        "est_output_tokens": 800
+      },
+      "expect": {
+        "task_class": "heavy-lifting",
+        "recommended_supply_id": "local/qwen",
+        "unplaceable_reason": null,
+        "stage_target": "efficient",
+        "stage_reason": "recent-progress",
+        "selected_supply_id": "local/qwen",
+        "policy_feasible": true
+      }
+    },
+    {
+      "caller": "envoy-ext-proc",
+      "tack": { "pack": "triage-ci-v1", "category": "dependency-policy" },
+      "headers": {
+        "x-bowline-task-id": "ci-triage-42",
+        "x-bowline-step-id": "3",
+        "x-bowline-agent-signals": "[\"critical-error\"]",
+        "x-bowline-context-tokens": "12000"
+      },
+      "placement": {
+        "workload": { "route": "/v1/chat/completions", "team": "payments", "environment": "prod" },
+        "protocol": "chat-completions",
+        "est_input_tokens": 12000,
+        "est_output_tokens": 800
+      },
+      "expect": {
+        "task_class": "heavy-lifting",
+        "recommended_supply_id": "local/qwen",
+        "unplaceable_reason": null,
+        "stage_target": "capable",
+        "stage_reason": "current-critical-error",
+        "selected_supply_id": "public/frontier",
+        "policy_feasible": true
+      }
+    },
+    {
+      "caller": "envoy-ext-proc",
+      "tack": { "pack": "triage-ci-v1", "category": "environment" },
+      "headers": {
+        "x-bowline-task-id": "ci-triage-42",
+        "x-bowline-step-id": "4",
+        "x-bowline-agent-signals": "[\"tool-error\"]",
+        "x-bowline-context-tokens": "12000"
+      },
+      "placement": {
+        "workload": { "route": "/v1/chat/completions", "team": "payments", "environment": "prod" },
+        "protocol": "chat-completions",
+        "est_input_tokens": 12000,
+        "est_output_tokens": 800
+      },
+      "expect": {
+        "task_class": "heavy-lifting",
+        "recommended_supply_id": "local/qwen",
+        "unplaceable_reason": null,
+        "stage_target": "capable",
+        "stage_reason": "recent-errors",
+        "selected_supply_id": "public/frontier",
+        "policy_feasible": true
+      }
+    },
+    {
+      "caller": "envoy-ext-proc",
+      "tack": null,
+      "headers": {
+        "x-bowline-task-id": "ci-triage-43",
+        "x-bowline-step-id": "1",
+        "x-bowline-agent-signals": "[\"write\"]",
+        "x-bowline-context-tokens": "200000"
+      },
+      "placement": {
+        "workload": { "route": "/v1/chat/completions", "team": "payments", "environment": "prod" },
+        "protocol": "chat-completions",
+        "est_input_tokens": 200000,
+        "est_output_tokens": 800
+      },
+      "expect": {
+        "task_class": "heavy-lifting",
+        "recommended_supply_id": "local/qwen",
+        "unplaceable_reason": null,
+        "stage_target": "capable",
+        "stage_reason": "switch-context-too-large",
+        "selected_supply_id": "public/frontier",
+        "policy_feasible": true
+      }
+    },
+    {
+      "caller": "envoy-ext-proc",
+      "tack": { "pack": "triage-ci-v1", "category": "build" },
+      "headers": {
+        "x-bowline-task-id": "ci-triage-44",
+        "x-bowline-step-id": "1",
+        "x-bowline-agent-signals": "[\"test-failed\"]",
+        "x-bowline-context-tokens": "12000"
+      },
+      "placement": {
+        "workload": { "route": "/v1/chat/completions", "app": "billing-agent" },
+        "protocol": "chat-completions",
+        "est_input_tokens": 12000,
+        "est_output_tokens": 800
+      },
+      "expect": {
+        "task_class": "judgment",
+        "recommended_supply_id": null,
+        "unplaceable_reason": "no-supply-clears-floor",
+        "stage_target": "capable",
+        "stage_reason": "default-capable",
+        "selected_supply_id": "public/frontier",
+        "policy_feasible": false
+      }
+    },
+    {
+      "caller": "litellm-pre-call-hook",
+      "tack": null,
+      "headers": {},
+      "placement": {
+        "workload": {
+          "api_key_digest": "sha256:1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988",
+          "app": "billing-agent",
+          "cost_center": "cc-1042"
+        },
+        "protocol": "responses",
+        "est_input_tokens": 4000,
+        "est_output_tokens": 1000
+      },
+      "expect": {
+        "task_class": "judgment",
+        "recommended_supply_id": null,
+        "unplaceable_reason": "no-supply-clears-floor",
+        "stage_target": null,
+        "stage_reason": null,
+        "selected_supply_id": null,
+        "policy_feasible": null
+      }
+    },
+    {
+      "caller": "litellm-pre-call-hook",
+      "tack": null,
+      "headers": {},
+      "placement": {
+        "workload": { "app": "search-indexer", "tags": ["batch"] },
+        "protocol": "embeddings",
+        "est_input_tokens": 50000,
+        "est_output_tokens": 0
+      },
+      "expect": {
+        "task_class": "mechanical",
+        "recommended_supply_id": "public/mini",
+        "unplaceable_reason": null,
+        "stage_target": null,
+        "stage_reason": null,
+        "selected_supply_id": null,
+        "policy_feasible": null
+      }
+    }
+  ]
+}

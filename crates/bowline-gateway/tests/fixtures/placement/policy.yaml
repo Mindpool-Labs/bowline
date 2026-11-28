@@ -1,0 +1,21 @@
+# Synthetic placement API test policy. It contains no credentials.
+version: 1
+identities:
+  - match: { app: billing-agent }
+    tags: [customer-data]
+rules:
+  - name: customer-data
+    subject: { tags: [customer-data] }
+    task_class: judgment
+    require:
+      supply_class: [owned, vpc-open-weights]
+  - name: payments-team
+    subject: { tags: ["team:payments"] }
+    task_class: heavy-lifting
+    require:
+      supply_class: [owned, vpc-open-weights, public-api]
+  - name: default
+    default: true
+    task_class: mechanical
+    require:
+      supply_class: [owned, vpc-open-weights, vpc-frontier, public-api]
