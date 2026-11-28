@@ -1938,6 +1938,7 @@ fn authority_report_adds_the_modeled_reprocessing_section_only_when_a_manifest_i
     assert_eq!(section["routed_steps"], 1);
     assert_eq!(section["cold_steps"], 1);
     assert_eq!(section["excluded_undispatched_steps"], 0);
+    assert_eq!(section["cache_guard_blocked_decisions"], 0);
     assert!(section["cache_adjusted_delta_micros"].is_null());
     let digest = section["manifest_digest"].as_str().unwrap();
     assert!(digest.starts_with("sha256:") && digest.len() == 71);
@@ -1952,6 +1953,11 @@ fn authority_report_adds_the_modeled_reprocessing_section_only_when_a_manifest_i
     let markdown = String::from_utf8(markdown.stdout).unwrap();
     assert!(markdown.contains("## Modeled context reprocessing"));
     assert!(markdown.contains("Excluded undispatched steps: `0`"));
+    assert!(
+        markdown.contains(
+            "Cache-guard blocked decisions (dispatched steps the guard kept on capable): `0` (budget `0`, dwell `0`, context `0`)"
+        )
+    );
     assert!(markdown.contains(digest));
 
     let invalid = dir.join("invalid-reprocessing.yaml");

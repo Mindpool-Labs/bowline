@@ -21,8 +21,8 @@ use std::cell::Cell;
 
 use bowline_core::ledger::{RoutingDecisionSourceV3, RoutingUnavailableCauseV3};
 use bowline_core::routing::{
-    select_stage, task_reference, RoutingReason, RoutingSelection, RoutingSignal, RoutingStep,
-    RoutingTarget, StageRoutingProfile,
+    select_stage_cache_aware, task_reference, RoutingReason, RoutingSelection, RoutingSignal,
+    RoutingStep, RoutingTarget, StageRoutingProfile,
 };
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,10 @@ struct StoredRecord {
     source: RoutingDecisionSourceV3,
     state_digest: String,
     decision_digest: String,
+    /// The trusted context size the selection used. Present only when the profile has a context
+    /// cap, so a record without one keeps its earlier bytes and digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +116,10 @@ struct StateData {
     /// Set by every refusal for capacity and cleared by the next successful commit. Never
     /// persisted: a restart re-derives it from the first refusal after recovery.
     capacity_exhausted: bool,
+    /// The latest `efficient` step per task whose request reached the candidate in this
+    /// activation. Never persisted: after a restart or failover no candidate cache is assumed
+    /// warm, so a configured context cap applies again.
+    candidate_dispatched: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,6 +348,34 @@ impl RoutingStateStore {
         signals: Vec<RoutingSignal>,
         source: RoutingDecisionSourceV3,
     ) -> Result<RoutingStoredDecision, RoutingStateError> {
+        self.decide_with_context(
+            task_id,
+            step_id,
+            route_digest,
+            profile,
+            signals,
+            source,
+            None,
+        )
+    }
+
+    /// `context_tokens` is the trusted, content-free context size of this step. It takes part in
+    /// selection, replay identity, and the state digest only when the profile has a context cap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_with_context(
+        &self,
+        task_id: &str,
+        step_id: u64,
+        route_digest: &str,
+        profile: &StageRoutingProfile,
+        signals: Vec<RoutingSignal>,
+        source: RoutingDecisionSourceV3,
+        context_tokens: Option<u64>,
+    ) -> Result<RoutingStoredDecision, RoutingStateError> {
+        let context_tokens = profile
+            .cache_guard
+            .and_then(|guard| guard.max_switch_context_tokens)
+            .and(context_tokens);
         if step_id == 0 || signals.len() > MAX_REQUEST_SIGNALS || route_digest.is_empty() {
             return Err(RoutingStateError::Invalid);
         }
@@ -364,9 +400,13 @@ impl RoutingStateStore {
             let expected = history.len() as u64 + 1;
             if step_id <= history.len() as u64 {
                 let prior = &history[(step_id - 1) as usize];
+                // The source is part of the step identity: the local decision API and the
+                // inference path never silently reuse each other's commitment.
                 if prior.route_digest == route_digest
                     && prior.profile_digest == profile_digest
                     && prior.signals == current.signals
+                    && prior.context_tokens == context_tokens
+                    && prior.source == source
                 {
                     return Ok(RoutingStoredDecision {
                         task_ref,
@@ -388,36 +428,45 @@ impl RoutingStateStore {
         } else if step_id != 1 {
             return Err(RoutingStateError::StepConflict);
         }
-        let prior_steps = history
-            .map(|records| {
-                records
-                    .iter()
-                    .map(|record| RoutingStep {
-                        signals: record.signals.clone(),
-                    })
-                    .collect::<Vec<_>>()
+        let records = history.map(Vec::as_slice).unwrap_or_default();
+        let prior_steps = records
+            .iter()
+            .map(|record| RoutingStep {
+                signals: record.signals.clone(),
             })
-            .unwrap_or_default();
-        let RoutingSelection { target, reason } = select_stage(profile, &prior_steps, &current)
-            .map_err(|_| RoutingStateError::Invalid)?;
-        let prior_state = history
-            .and_then(|records| records.last())
+            .collect::<Vec<_>>();
+        let prior_targets = records
+            .iter()
+            .map(|record| record.target)
+            .collect::<Vec<_>>();
+        let prior_candidate_dispatched = records
+            .last()
+            .is_some_and(|last| data.candidate_dispatched.get(&task_ref) == Some(&last.step_id));
+        let RoutingSelection { target, reason } = select_stage_cache_aware(
+            profile,
+            &prior_steps,
+            &prior_targets,
+            &current,
+            context_tokens,
+            prior_candidate_dispatched,
+        )
+        .map_err(|_| RoutingStateError::Invalid)?;
+        let prior_state = records
+            .last()
             .map(|record| record.state_digest.as_str())
             .unwrap_or("empty");
-        let state_digest = digest(
-            b"bowline.routing.state.v1",
-            &(
-                prior_state,
-                &task_ref,
-                step_id,
-                route_digest,
-                &profile_digest,
-                &current.signals,
-                target,
-                reason,
-                source,
-            ),
-        );
+        let state_digest = state_digest(StateDigestInput {
+            prior_state,
+            task_ref: &task_ref,
+            step_id,
+            route_digest,
+            profile_digest: &profile_digest,
+            signals: &current.signals,
+            target,
+            reason,
+            source,
+            context_tokens,
+        });
         let decision_digest = digest(
             b"bowline.routing.decision.v1",
             &(
@@ -442,6 +491,7 @@ impl RoutingStateStore {
             source,
             state_digest: state_digest.clone(),
             decision_digest: decision_digest.clone(),
+            context_tokens,
         };
         // The rollback journal is the first durable mutation. It names both the old committed
         // prefix and the exact next prefix, so a failed call can never become a later decision.
@@ -512,6 +562,41 @@ impl RoutingStateStore {
         })
     }
 
+    /// Records that the request for an accepted `efficient` step reached the candidate. Only a
+    /// confirmed candidate dispatch on an authority-granting route may call this. The fact lives
+    /// in memory for this activation only, so recovery never assumes a warm candidate cache.
+    /// An unknown task, an unaccepted step, or a `capable` step is ignored.
+    pub fn record_candidate_dispatch(&self, task_ref: &str, step_id: u64) {
+        let mut data = self
+            .data
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let accepted_efficient = data.tasks.get(task_ref).is_some_and(|records| {
+            step_id
+                .checked_sub(1)
+                .and_then(|index| records.get(usize::try_from(index).ok()?))
+                .is_some_and(|record| record.target == RoutingTarget::Efficient)
+        });
+        if !accepted_efficient {
+            return;
+        }
+        let latest = data
+            .candidate_dispatched
+            .entry(task_ref.to_owned())
+            .or_insert(step_id);
+        *latest = (*latest).max(step_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidate_dispatched_step(&self, task_ref: &str) -> Option<u64> {
+        self.data
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .candidate_dispatched
+            .get(task_ref)
+            .copied()
+    }
+
     pub fn active_tasks(&self) -> usize {
         self.data
             .lock()
@@ -533,6 +618,67 @@ impl RoutingStateStore {
             segments: data.segments.len(),
             segment_capacity: self.limits.max_segments,
         }
+    }
+}
+
+struct StateDigestInput<'a> {
+    prior_state: &'a str,
+    task_ref: &'a str,
+    step_id: u64,
+    route_digest: &'a str,
+    profile_digest: &'a str,
+    signals: &'a [RoutingSignal],
+    target: RoutingTarget,
+    reason: RoutingReason,
+    source: RoutingDecisionSourceV3,
+    context_tokens: Option<u64>,
+}
+
+/// One derivation for both the writer and recovery. A record without context tokens keeps the
+/// v1 domain and tuple; a record with them uses a separate domain, so the two never collide.
+fn state_digest(input: StateDigestInput<'_>) -> String {
+    let StateDigestInput {
+        prior_state,
+        task_ref,
+        step_id,
+        route_digest,
+        profile_digest,
+        signals,
+        target,
+        reason,
+        source,
+        context_tokens,
+    } = input;
+    match context_tokens {
+        None => digest(
+            b"bowline.routing.state.v1",
+            &(
+                prior_state,
+                task_ref,
+                step_id,
+                route_digest,
+                profile_digest,
+                signals,
+                target,
+                reason,
+                source,
+            ),
+        ),
+        Some(tokens) => digest(
+            b"bowline.routing.state.v2",
+            &(
+                prior_state,
+                task_ref,
+                step_id,
+                route_digest,
+                profile_digest,
+                signals,
+                target,
+                reason,
+                source,
+                tokens,
+            ),
+        ),
     }
 }
 
@@ -850,20 +996,18 @@ fn validate_record(
     {
         return Err(RoutingStateError::Corrupt);
     }
-    let expected_state = digest(
-        b"bowline.routing.state.v1",
-        &(
-            prior_state.unwrap_or("empty"),
-            &record.task_ref,
-            record.step_id,
-            &record.route_digest,
-            &record.profile_digest,
-            &record.signals,
-            record.target,
-            record.reason,
-            record.source,
-        ),
-    );
+    let expected_state = state_digest(StateDigestInput {
+        prior_state: prior_state.unwrap_or("empty"),
+        task_ref: &record.task_ref,
+        step_id: record.step_id,
+        route_digest: &record.route_digest,
+        profile_digest: &record.profile_digest,
+        signals: &record.signals,
+        target: record.target,
+        reason: record.reason,
+        source: record.source,
+        context_tokens: record.context_tokens,
+    });
     let expected_decision = digest(
         b"bowline.routing.decision.v1",
         &(
@@ -1574,6 +1718,511 @@ mod tests {
             exploration_threshold: 2,
             progress_threshold: 2,
             default_target: RoutingTarget::Capable,
+            cache_guard: None,
+        }
+    }
+
+    fn guarded_profile(max_switches: u32, min_dwell: u32, cap: Option<u64>) -> StageRoutingProfile {
+        StageRoutingProfile {
+            recent_window: 1,
+            error_threshold: 1,
+            exploration_threshold: 1,
+            progress_threshold: 1,
+            cache_guard: Some(bowline_core::routing::StageCacheGuard {
+                max_switches_per_task: max_switches,
+                min_dwell_steps: min_dwell,
+                max_switch_context_tokens: cap,
+                min_break_even_steps: None,
+            }),
+            ..profile()
+        }
+    }
+
+    fn decide_context(
+        store: &RoutingStateStore,
+        task: &str,
+        step: u64,
+        profile: &StageRoutingProfile,
+        signals: &[RoutingSignal],
+        context_tokens: Option<u64>,
+    ) -> Result<RoutingStoredDecision, RoutingStateError> {
+        store.decide_with_context(
+            task,
+            step,
+            "sha256:route",
+            profile,
+            signals.to_vec(),
+            RoutingDecisionSourceV3::TrustedImmediatePeer,
+            context_tokens,
+        )
+    }
+
+    fn segment_bytes(root: &Path) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for entry in fs::read_dir(root.join("routing-state")).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("segment"))
+            {
+                bytes.extend(fs::read(path).unwrap());
+            }
+        }
+        bytes
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    #[test]
+    fn an_unguarded_decision_keeps_the_v1_state_digest_and_record_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        // Context tokens without a cap play no part, so this is the v0.1 decision exactly.
+        let decision = decide_context(
+            &store,
+            "task",
+            1,
+            &profile(),
+            &[RoutingSignal::Write],
+            Some(12_345),
+        )
+        .unwrap();
+        let expected = digest(
+            b"bowline.routing.state.v1",
+            &(
+                "empty",
+                &decision.task_ref,
+                1_u64,
+                "sha256:route",
+                &profile().digest(),
+                &vec![RoutingSignal::Write],
+                decision.target,
+                decision.reason,
+                RoutingDecisionSourceV3::TrustedImmediatePeer,
+            ),
+        );
+        assert_eq!(decision.state_digest, expected);
+        assert!(!contains(&segment_bytes(dir.path()), b"context_tokens"));
+        // An unguarded replay ignores the context size.
+        assert!(
+            decide_context(&store, "task", 1, &profile(), &[RoutingSignal::Write], None)
+                .unwrap()
+                .replayed
+        );
+    }
+
+    #[test]
+    fn cache_guard_hysteresis_survives_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = guarded_profile(1, 1, None);
+        let store = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        let first =
+            decide_context(&store, "task", 1, &profile, &[RoutingSignal::Write], None).unwrap();
+        assert_eq!(
+            (first.target, first.reason),
+            (RoutingTarget::Efficient, RoutingReason::RecentProgress)
+        );
+        let second = decide_context(
+            &store,
+            "task",
+            2,
+            &profile,
+            &[RoutingSignal::ToolError],
+            None,
+        )
+        .unwrap();
+        assert_eq!(second.reason, RoutingReason::RecentErrors);
+        drop(store);
+
+        let reopened = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        let third = decide_context(
+            &reopened,
+            "task",
+            3,
+            &profile,
+            &[RoutingSignal::Write],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (third.target, third.reason),
+            (RoutingTarget::Capable, RoutingReason::SwitchBudgetExhausted)
+        );
+        // A different task has its own budget.
+        let other = decide_context(
+            &reopened,
+            "other",
+            1,
+            &profile,
+            &[RoutingSignal::Write],
+            None,
+        )
+        .unwrap();
+        assert_eq!(other.target, RoutingTarget::Efficient);
+        // The dwell guard reads the same recovered history.
+        let dwell = guarded_profile(4, 3, None);
+        decide_context(&reopened, "dwell", 1, &dwell, &[RoutingSignal::Write], None).unwrap();
+        decide_context(
+            &reopened,
+            "dwell",
+            2,
+            &dwell,
+            &[RoutingSignal::ToolError],
+            None,
+        )
+        .unwrap();
+        drop(reopened);
+        let reopened = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        let blocked =
+            decide_context(&reopened, "dwell", 3, &dwell, &[RoutingSignal::Write], None).unwrap();
+        assert_eq!(
+            (blocked.target, blocked.reason),
+            (RoutingTarget::Capable, RoutingReason::SwitchDwellActive)
+        );
+    }
+
+    #[test]
+    fn a_context_cap_binds_context_tokens_into_replay_and_the_state_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = guarded_profile(8, 1, Some(1_000));
+        let store = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        for (task, tokens) in [("missing", None), ("oversized", Some(1_001))] {
+            let decision =
+                decide_context(&store, task, 1, &profile, &[RoutingSignal::Write], tokens).unwrap();
+            assert_eq!(
+                (decision.target, decision.reason),
+                (RoutingTarget::Capable, RoutingReason::SwitchContextTooLarge),
+                "{task}"
+            );
+        }
+        let within = decide_context(
+            &store,
+            "within",
+            1,
+            &profile,
+            &[RoutingSignal::Write],
+            Some(1_000),
+        )
+        .unwrap();
+        assert_eq!(within.target, RoutingTarget::Efficient);
+        let expected = digest(
+            b"bowline.routing.state.v2",
+            &(
+                "empty",
+                &within.task_ref,
+                1_u64,
+                "sha256:route",
+                &profile.digest(),
+                &vec![RoutingSignal::Write],
+                RoutingTarget::Efficient,
+                RoutingReason::RecentProgress,
+                RoutingDecisionSourceV3::TrustedImmediatePeer,
+                1_000_u64,
+            ),
+        );
+        assert_eq!(within.state_digest, expected);
+        assert!(contains(
+            &segment_bytes(dir.path()),
+            b"\"context_tokens\":1000"
+        ));
+        assert!(
+            decide_context(
+                &store,
+                "within",
+                1,
+                &profile,
+                &[RoutingSignal::Write],
+                Some(1_000)
+            )
+            .unwrap()
+            .replayed
+        );
+        for changed in [None, Some(999), Some(1_001)] {
+            assert_eq!(
+                decide_context(
+                    &store,
+                    "within",
+                    1,
+                    &profile,
+                    &[RoutingSignal::Write],
+                    changed
+                ),
+                Err(RoutingStateError::StepConflict),
+                "{changed:?}"
+            );
+        }
+        drop(store);
+
+        // Recovery verifies the v2 digests and keeps the bound replay identity.
+        let reopened = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        let replayed = decide_context(
+            &reopened,
+            "within",
+            1,
+            &profile,
+            &[RoutingSignal::Write],
+            Some(1_000),
+        )
+        .unwrap();
+        assert!(replayed.replayed);
+        assert_eq!(replayed.state_digest, within.state_digest);
+        // Staying on a candidate that served step 1 in this activation is not a switch, so it
+        // needs no context size.
+        reopened.record_candidate_dispatch(&within.task_ref, 1);
+        let stay = decide_context(
+            &reopened,
+            "within",
+            2,
+            &profile,
+            &[RoutingSignal::Write],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (stay.target, stay.reason),
+            (RoutingTarget::Efficient, RoutingReason::RecentProgress)
+        );
+    }
+
+    #[test]
+    fn a_tampered_context_token_is_detected_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = guarded_profile(8, 1, Some(1_000));
+        let store = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        decide_context(
+            &store,
+            "task",
+            1,
+            &profile,
+            &[RoutingSignal::Write],
+            Some(1_000),
+        )
+        .unwrap();
+        drop(store);
+        let record = StoredRecord {
+            task_ref: "hmac-sha256:".to_owned() + &"a".repeat(64),
+            step_id: 1,
+            route_digest: format!("sha256:{}", "b".repeat(64)),
+            profile_digest: format!("sha256:{}", "c".repeat(64)),
+            signals: vec![RoutingSignal::Write],
+            target: RoutingTarget::Efficient,
+            reason: RoutingReason::RecentProgress,
+            source: RoutingDecisionSourceV3::TrustedImmediatePeer,
+            state_digest: String::new(),
+            decision_digest: String::new(),
+            context_tokens: Some(1_000),
+        };
+        let input = |tokens| StateDigestInput {
+            prior_state: "empty",
+            task_ref: &record.task_ref,
+            step_id: 1,
+            route_digest: &record.route_digest,
+            profile_digest: &record.profile_digest,
+            signals: &record.signals,
+            target: record.target,
+            reason: record.reason,
+            source: record.source,
+            context_tokens: tokens,
+        };
+        let sealed = StoredRecord {
+            state_digest: state_digest(input(Some(1_000))),
+            ..record.clone()
+        };
+        let sealed = StoredRecord {
+            decision_digest: digest(
+                b"bowline.routing.decision.v1",
+                &(
+                    &sealed.task_ref,
+                    sealed.step_id,
+                    &sealed.route_digest,
+                    &sealed.profile_digest,
+                    sealed.target,
+                    sealed.reason,
+                    sealed.source,
+                    &sealed.state_digest,
+                ),
+            ),
+            ..sealed
+        };
+        assert_eq!(validate_record(&sealed, None), Ok(()));
+        for tampered in [None, Some(999), Some(1_001)] {
+            let changed = StoredRecord {
+                context_tokens: tampered,
+                ..sealed.clone()
+            };
+            assert_eq!(
+                validate_record(&changed, None),
+                Err(RoutingStateError::Corrupt),
+                "{tampered:?}"
+            );
+        }
+        assert_ne!(state_digest(input(None)), state_digest(input(Some(1_000))));
+        assert!(serde_json::from_str::<StoredRecord>(
+            &serde_json::to_string(&sealed)
+                .unwrap()
+                .replace("\"context_tokens\":1000", "\"context_tokens\":\"1000\"")
+        )
+        .is_err());
+    }
+
+    /// Rewrites the first frame of segment 0 with a same-length payload and a valid CRC, so only
+    /// the record digests can detect the change.
+    fn rewrite_first_frame(root: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let segment = segment_path(&root.join("routing-state"), 0);
+        let mut frame = fs::read(&segment).unwrap();
+        let payload_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&frame[8..8 + payload_len]).unwrap();
+        edit(&mut record);
+        let payload = serde_json::to_vec(&record).unwrap();
+        assert_eq!(
+            payload.len(),
+            payload_len,
+            "the tampered frame keeps its length"
+        );
+        let mut crc = Hasher::new();
+        crc.update(&payload);
+        frame[4..8].copy_from_slice(&crc.finalize().to_be_bytes());
+        frame[8..8 + payload_len].copy_from_slice(&payload);
+        fs::write(segment, frame).unwrap();
+    }
+
+    #[test]
+    fn an_on_disk_tampered_context_size_is_rejected_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = guarded_profile(8, 1, Some(1_000));
+        let store = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        let committed = decide_context(
+            &store,
+            "task",
+            1,
+            &profile,
+            &[RoutingSignal::Write],
+            Some(1_000),
+        )
+        .unwrap();
+        assert_eq!(committed.target, RoutingTarget::Efficient);
+        drop(store);
+        let segment = segment_path(&dir.path().join("routing-state"), 0);
+        let original = fs::read(&segment).unwrap();
+        // The untouched bytes recover and replay the bound decision.
+        let reopened = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        assert!(
+            decide_context(
+                &reopened,
+                "task",
+                1,
+                &profile,
+                &[RoutingSignal::Write],
+                Some(1_000)
+            )
+            .unwrap()
+            .replayed
+        );
+        drop(reopened);
+        // An oversized or changed context size with a valid frame CRC is still corrupt.
+        for tampered in [1_001_u64, 9_999] {
+            rewrite_first_frame(dir.path(), |record| {
+                record["context_tokens"] = serde_json::json!(tampered);
+            });
+            assert!(
+                matches!(
+                    RoutingStateStore::open(dir.path(), RoutingStateLimits::default()),
+                    Err(RoutingStateError::Corrupt)
+                ),
+                "{tampered}"
+            );
+            fs::write(&segment, &original).unwrap();
+        }
+        RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+    }
+
+    #[test]
+    fn an_undispatched_efficient_step_cannot_bypass_the_context_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = guarded_profile(8, 1, Some(1_000));
+        let store = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        let blocked = (RoutingTarget::Capable, RoutingReason::SwitchContextTooLarge);
+        let stay = (RoutingTarget::Efficient, RoutingReason::RecentProgress);
+        let write = [RoutingSignal::Write];
+        let pair = |decision: RoutingStoredDecision| (decision.target, decision.reason);
+
+        // Step 1 selected efficient but never reached the candidate.
+        let cold = decide_context(&store, "cold", 1, &profile, &write, Some(1_000)).unwrap();
+        assert_eq!(pair(cold.clone()), stay);
+        for (step, tokens) in [(2, None), (3, Some(1_001))] {
+            assert_eq!(
+                pair(decide_context(&store, "cold", step, &profile, &write, tokens).unwrap()),
+                blocked,
+                "{tokens:?}"
+            );
+        }
+        // A capable step, an unknown task, and an unaccepted step record nothing.
+        store.record_candidate_dispatch(&cold.task_ref, 2);
+        store.record_candidate_dispatch(&cold.task_ref, 0);
+        store.record_candidate_dispatch(&cold.task_ref, 99);
+        store.record_candidate_dispatch("hmac-sha256:unknown", 1);
+        assert!(store.data.lock().unwrap().candidate_dispatched.is_empty());
+
+        // A confirmed dispatch of the last step lets the task stay without a context size.
+        let warm = decide_context(&store, "warm", 1, &profile, &write, Some(10)).unwrap();
+        store.record_candidate_dispatch(&warm.task_ref, 1);
+        assert_eq!(
+            pair(decide_context(&store, "warm", 2, &profile, &write, None).unwrap()),
+            stay
+        );
+        // Only the last step counts: step 2 was not dispatched.
+        assert_eq!(
+            pair(decide_context(&store, "warm", 3, &profile, &write, None).unwrap()),
+            blocked
+        );
+
+        // A restart never assumes a warm candidate cache.
+        let restart = decide_context(&store, "restart", 1, &profile, &write, Some(10)).unwrap();
+        store.record_candidate_dispatch(&restart.task_ref, 1);
+        drop(store);
+        let reopened = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        assert_eq!(
+            pair(decide_context(&reopened, "restart", 2, &profile, &write, None).unwrap()),
+            blocked
+        );
+    }
+
+    #[test]
+    fn a_step_committed_by_one_source_conflicts_for_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        let decide = |task: &str, source| {
+            store.decide_with_source(
+                task,
+                1,
+                "sha256:route",
+                &profile(),
+                vec![RoutingSignal::Write],
+                source,
+            )
+        };
+        for (first, second) in [
+            (
+                RoutingDecisionSourceV3::LocalDecisionApi,
+                RoutingDecisionSourceV3::TrustedImmediatePeer,
+            ),
+            (
+                RoutingDecisionSourceV3::TrustedImmediatePeer,
+                RoutingDecisionSourceV3::LocalDecisionApi,
+            ),
+        ] {
+            let task = format!("{first:?}");
+            assert!(!decide(&task, first).unwrap().replayed);
+            assert_eq!(decide(&task, second), Err(RoutingStateError::StepConflict));
+            let replay = decide(&task, first).unwrap();
+            assert!(replay.replayed);
+            assert_eq!(replay.source, first);
         }
     }
 
@@ -2675,13 +3324,18 @@ mod tests {
             .unwrap();
         drop(store);
         let reopened = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
-        assert_eq!(
-            reopened
-                .decide("task", 1, "sha256:route", &profile(), vec![])
-                .unwrap()
-                .source,
-            RoutingDecisionSourceV3::LocalDecisionApi
-        );
+        let replayed = reopened
+            .decide_with_source(
+                "task",
+                1,
+                "sha256:route",
+                &profile(),
+                vec![],
+                RoutingDecisionSourceV3::LocalDecisionApi,
+            )
+            .unwrap();
+        assert!(replayed.replayed);
+        assert_eq!(replayed.source, RoutingDecisionSourceV3::LocalDecisionApi);
         drop(reopened);
 
         let root = dir.path().join("routing-state");

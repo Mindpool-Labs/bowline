@@ -195,6 +195,19 @@ pub struct ReprocessingSection {
     pub switches_to_capable: u64,
     /// Routed outcomes that never reached a model: rejected before dispatch or fail-closed.
     pub excluded_undispatched_steps: u64,
+    /// Dispatched routed steps whose routing decision the cache guard retained on `capable`
+    /// although the profile thresholds selected `efficient`. This counts guarded decisions, not
+    /// avoided cache reloads: it does not model what an `efficient` dispatch would have cost.
+    /// Steps that never reached a model are excluded, as in the rest of this section.
+    /// Absent, and defaulted to 0, in a report written before the cache guard existed.
+    #[serde(default)]
+    pub cache_guard_blocked_decisions: u64,
+    #[serde(default)]
+    pub cache_guard_blocked_by_budget: u64,
+    #[serde(default)]
+    pub cache_guard_blocked_by_dwell: u64,
+    #[serde(default)]
+    pub cache_guard_blocked_by_context: u64,
     pub reprocessing_cost_micros: Option<u64>,
     pub cache_adjusted_enforced_cost_micros: Option<u64>,
     pub cache_adjusted_counterfactual_cost_micros: Option<u64>,
@@ -401,6 +414,19 @@ fn aggregate_reprocessing_section(
         .clone()
         .filter_map(|outcome| Some((outcome.decision_id.as_str(), routed_step(outcome)?)))
         .collect();
+    // One semantic routing reason per (task, step), whether or not a model served the step.
+    let reason_by_step: BTreeMap<(&str, u64), crate::routing::RoutingReason> = outcomes
+        .clone()
+        .filter_map(|outcome| match outcome.routing.as_ref() {
+            Some(crate::ledger::AuthorityRoutingBindingV3::Decision {
+                task_reference_digest,
+                step_id,
+                reason,
+                ..
+            }) => Some(((task_reference_digest.as_str(), *step_id), *reason)),
+            _ => None,
+        })
+        .collect();
     let mut excluded_undispatched_steps = 0_u64;
     let mut steps = Vec::new();
     for outcome in outcomes {
@@ -467,11 +493,49 @@ fn aggregate_reprocessing_section(
         switches_to_efficient: 0,
         switches_to_capable: 0,
         excluded_undispatched_steps,
+        cache_guard_blocked_decisions: 0,
+        cache_guard_blocked_by_budget: 0,
+        cache_guard_blocked_by_dwell: 0,
+        cache_guard_blocked_by_context: 0,
         reprocessing_cost_micros: None,
         cache_adjusted_enforced_cost_micros: None,
         cache_adjusted_counterfactual_cost_micros: None,
         cache_adjusted_delta_micros: None,
     };
+    // Only dispatched steps count, matching the step accounting below.
+    for reason in reason_by_step
+        .iter()
+        .filter(|(step, _)| targets_by_step.contains_key(step))
+        .map(|(_, reason)| reason)
+    {
+        use crate::routing::RoutingReason;
+        let (counter, metric) = match reason {
+            RoutingReason::SwitchBudgetExhausted => (
+                &mut section.cache_guard_blocked_by_budget,
+                "cache_guard_blocked_by_budget",
+            ),
+            RoutingReason::SwitchDwellActive => (
+                &mut section.cache_guard_blocked_by_dwell,
+                "cache_guard_blocked_by_dwell",
+            ),
+            RoutingReason::SwitchContextTooLarge => (
+                &mut section.cache_guard_blocked_by_context,
+                "cache_guard_blocked_by_context",
+            ),
+            RoutingReason::CurrentCriticalError
+            | RoutingReason::CurrentContextPressure
+            | RoutingReason::RecentNoProgress
+            | RoutingReason::RecentErrors
+            | RoutingReason::RecentExploration
+            | RoutingReason::RecentProgress
+            | RoutingReason::DefaultCapable => continue,
+        };
+        ControlledAccumulator::increment(counter, metric)?;
+        ControlledAccumulator::increment(
+            &mut section.cache_guard_blocked_decisions,
+            "cache_guard_blocked_decisions",
+        )?;
+    }
     let (mut reprocessing, mut enforced, mut counterfactual) = (0_u64, 0_u64, 0_u64);
     for (task, step_id, target, outcome) in &steps {
         ControlledAccumulator::increment(&mut section.routed_steps, "routed_steps")?;
@@ -1197,6 +1261,165 @@ targets:
         aggregate_reprocessing_section(records, complete, &manifest()).unwrap()
     }
 
+    /// A routed step with an explicit routing reason. Its semantic target follows the reason.
+    fn reasoned_step(
+        task_reference_digest: &str,
+        step_id: u64,
+        reason: RoutingReason,
+        served: PlanTarget,
+        input: Option<u64>,
+        output: Option<u64>,
+    ) -> AuthorityRecordV2 {
+        let target = if reason == RoutingReason::RecentProgress {
+            RoutingTarget::Efficient
+        } else {
+            RoutingTarget::Capable
+        };
+        let mut record = served_step(
+            task_reference_digest,
+            step_id,
+            target,
+            served,
+            input,
+            output,
+        );
+        if let AuthorityRecordV2::Outcome { outcome, .. } = &mut record {
+            if let Some(AuthorityRoutingBindingV3::Decision { reason: bound, .. }) =
+                outcome.routing.as_mut()
+            {
+                *bound = reason;
+            }
+        }
+        record
+    }
+
+    #[test]
+    fn cache_guard_blocked_decisions_are_counted_separately_by_reason_for_dispatched_steps() {
+        let t = task(4);
+        let u = task(5);
+        let io = (Some(100_000), Some(1_000));
+        let records = [
+            reasoned_step(
+                &t,
+                1,
+                RoutingReason::RecentProgress,
+                PlanTarget::Candidate,
+                io.0,
+                io.1,
+            ),
+            reasoned_step(
+                &t,
+                2,
+                RoutingReason::RecentErrors,
+                PlanTarget::Original,
+                io.0,
+                io.1,
+            ),
+            reasoned_step(
+                &t,
+                3,
+                RoutingReason::SwitchDwellActive,
+                PlanTarget::Original,
+                io.0,
+                io.1,
+            ),
+            reasoned_step(
+                &t,
+                4,
+                RoutingReason::SwitchBudgetExhausted,
+                PlanTarget::Original,
+                io.0,
+                io.1,
+            ),
+            reasoned_step(
+                &t,
+                5,
+                RoutingReason::SwitchContextTooLarge,
+                PlanTarget::Original,
+                io.0,
+                io.1,
+            ),
+            reasoned_step(
+                &t,
+                6,
+                RoutingReason::DefaultCapable,
+                PlanTarget::Original,
+                io.0,
+                io.1,
+            ),
+            // A blocked step that never reached a model is excluded, like every undispatched step.
+            reasoned_step(
+                &u,
+                1,
+                RoutingReason::SwitchContextTooLarge,
+                PlanTarget::None,
+                None,
+                None,
+            ),
+        ];
+        let result = section(&records, true);
+        assert_eq!(result.cache_guard_blocked_decisions, 3);
+        assert_eq!(result.cache_guard_blocked_by_budget, 1);
+        assert_eq!(result.cache_guard_blocked_by_dwell, 1);
+        assert_eq!(result.cache_guard_blocked_by_context, 1);
+        assert_eq!(result.excluded_undispatched_steps, 1);
+        // A guard-blocked decision stays on the capable cache, so it is priced as steady.
+        assert_eq!(
+            (
+                result.cold_steps,
+                result.switch_steps,
+                result.steady_steps,
+                result.switches_to_efficient,
+                result.switches_to_capable,
+            ),
+            (1, 1, 4, 0, 1)
+        );
+        // Record order does not change the counts.
+        let mut reversed = records.to_vec();
+        reversed.reverse();
+        assert_eq!(section(&reversed, true), result);
+
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["cache_guard_blocked_decisions"], 3);
+        assert_eq!(json["cache_guard_blocked_by_budget"], 1);
+        assert_eq!(json["cache_guard_blocked_by_dwell"], 1);
+        assert_eq!(json["cache_guard_blocked_by_context"], 1);
+
+        // A section written before the cache guard existed loads with the counters at zero.
+        let mut legacy = json.clone();
+        for field in [
+            "cache_guard_blocked_decisions",
+            "cache_guard_blocked_by_budget",
+            "cache_guard_blocked_by_dwell",
+            "cache_guard_blocked_by_context",
+        ] {
+            legacy.as_object_mut().unwrap().remove(field);
+        }
+        let reloaded: ReprocessingSection = serde_json::from_value(legacy).unwrap();
+        assert_eq!(reloaded.cache_guard_blocked_decisions, 0);
+        assert_eq!(reloaded.cache_guard_blocked_by_context, 0);
+        assert_eq!(reloaded.routed_steps, result.routed_steps);
+    }
+
+    #[test]
+    fn a_run_without_cache_guard_reasons_reports_no_blocked_decisions() {
+        let t = task(6);
+        let records = [
+            step(&t, 1, RoutingTarget::Capable, Some(100_000), Some(1_000)),
+            step(&t, 2, RoutingTarget::Efficient, Some(120_000), Some(2_000)),
+        ];
+        let result = section(&records, true);
+        assert_eq!(result.cache_guard_blocked_decisions, 0);
+        assert_eq!(
+            (
+                result.cache_guard_blocked_by_budget,
+                result.cache_guard_blocked_by_dwell,
+                result.cache_guard_blocked_by_context
+            ),
+            (0, 0, 0)
+        );
+    }
+
     /// Golden vector. Rates from `EXAMPLE_MANIFEST`, in micros per Mtok: capable input 5_000_000,
     /// output 25_000_000; efficient input 3_000_000, output 15_000_000. Cache read 0.1x, write
     /// 1.25x, steady hit h = 0.95 for both targets.
@@ -1243,6 +1466,10 @@ targets:
                 switches_to_efficient: 1,
                 switches_to_capable: 1,
                 excluded_undispatched_steps: 0,
+                cache_guard_blocked_decisions: 0,
+                cache_guard_blocked_by_budget: 0,
+                cache_guard_blocked_by_dwell: 0,
+                cache_guard_blocked_by_context: 0,
                 reprocessing_cost_micros: Some(1_158_050),
                 cache_adjusted_enforced_cost_micros: Some(2_080_000),
                 cache_adjusted_counterfactual_cost_micros: Some(979_750),

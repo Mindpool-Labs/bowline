@@ -8,16 +8,16 @@
 - [x] `specs/04-standalone-placement-api.md` — Standalone advisory placement API
 
 ## Pending Branch Hygiene (Pre-Wave 1)
-- [ ] `fix/rustls-advisory` (`7bd0453`) — Review & rebase-merge `RUSTSEC-2026-0285` lockfile fix into `main`
-- [ ] Delete already-incorporated branches (`feat/reprocessing-cost`, `docs/release-process-alignment`)
-- [ ] Fast-forward `dev` to `main`
+- [x] `fix/rustls-advisory` (`7bd0453`) — Integrated linearly onto `dev`; branch retained for PR to protected `main`
+- [x] Delete already-incorporated branches (`feat/reprocessing-cost`, `docs/release-process-alignment`)
+- [x] Fast-forward `dev` over `main`
 
 ## Planned Parallel Development Waves (v0.2)
-- **Wave 0 (Serial — Lead):** Land `specs/`, `AGENTS.md`, `PROGRESS.md`, and `fix/rustls-advisory` cleanly on `main`/`dev`.
+- **Wave 0 (Serial — Lead):** [x] Landed `specs/`, `AGENTS.md`, `PROGRESS.md`, and `fix/rustls-advisory` on `dev`.
 - **Wave 1 (Parallel Worktrees):**
-  - `wt-bowline-cache-routing`: Spec 01 (`crates/bowline-core/src/routing.rs`, `enforcement.rs`, `report.rs`)
-  - `wt-bowline-state-retention`: Spec 02 (`crates/bowline-gateway/src/routing_state.rs`, `health.rs`)
-  - `wt-bowline-tack-observe`: Spec 03 Part A (`crates/bowline-gateway/src/switchyard_observe.rs` → `advisory_observe`)
+  - [x] `wt-bowline-cache-routing`: Spec 01 (`StageCacheGuard`, hysteresis, `x-bowline-context-tokens`, reprocessing blocked-decision counts) — audited by Codex Astra 6.2, remediated, and integrated.
+  - [ ] `wt-bowline-state-retention`: Spec 02 (`crates/bowline-gateway/src/routing_state.rs`, `health.rs`)
+  - [ ] `wt-bowline-tack-observe`: Spec 03 Part A (`crates/bowline-gateway/src/advisory_observe.rs` + `config.rs`)
 - **Wave 2 (Parallel Worktrees):**
   - `wt-bowline-canary-prejudge`: Spec 03 Part B (`crates/bowline-gateway/src/canary.rs`, `judge.rs`)
   - `wt-bowline-placement-api`: Spec 04 (`crates/bowline-gateway/src/routing_api.rs` + Envoy/LiteLLM fixtures)

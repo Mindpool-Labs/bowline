@@ -23,7 +23,14 @@ pub(crate) struct RoutingMetadata {
     pub(crate) task_id: String,
     pub(crate) step_id: u64,
     pub(crate) signals: Vec<RoutingSignal>,
+    /// Trusted, content-free context size from `x-bowline-context-tokens`. A missing or invalid
+    /// value is `None`, which a configured context cap treats as too large.
+    pub(crate) context_tokens: Option<u64>,
 }
+
+pub(crate) const CONTEXT_TOKENS_HEADER: &str = "x-bowline-context-tokens";
+/// `u64::MAX` has 20 decimal digits.
+const MAX_CONTEXT_TOKENS_DIGITS: usize = 20;
 
 /// Routing metadata has a typed unavailable result because the evidence boundary must preserve
 /// why a configured route retained its capable upstream.
@@ -163,7 +170,18 @@ pub(crate) fn resolve_routing_metadata(
         task_id,
         step_id,
         signals,
+        context_tokens: resolve_context_tokens_header(headers),
     })
+}
+
+/// One unsigned decimal integer: 1 to 20 ASCII digits, leading zeros allowed, no sign, no
+/// whitespace, and no overflow. Anything else, including a repeated header, is `None`.
+fn resolve_context_tokens_header(headers: &HeaderMap) -> Option<u64> {
+    let value = single_header(headers, CONTEXT_TOKENS_HEADER)?;
+    let decimal = !value.is_empty()
+        && value.len() <= MAX_CONTEXT_TOKENS_DIGITS
+        && value.bytes().all(|byte| byte.is_ascii_digit());
+    decimal.then(|| value.parse::<u64>().ok()).flatten()
 }
 
 fn resolve_routing_identifier_header(headers: &HeaderMap, name: &str) -> AuthorityHeader<String> {
@@ -262,7 +280,10 @@ mod routing_metadata_tests {
         );
         assert!(matches!(
             resolve_routing_metadata(&headers, true),
-            RoutingMetadataResolution::Valid(_)
+            RoutingMetadataResolution::Valid(RoutingMetadata {
+                context_tokens: None,
+                ..
+            })
         ));
         assert!(matches!(
             resolve_routing_metadata(&headers, false),
@@ -281,5 +302,101 @@ mod routing_metadata_tests {
             resolve_routing_metadata(&headers, true),
             RoutingMetadataResolution::Unavailable(RoutingUnavailableCauseV3::MalformedMetadata)
         ));
+    }
+
+    fn routed_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-bowline-task-id", "task-1".parse().unwrap());
+        headers.insert("x-bowline-step-id", "1".parse().unwrap());
+        headers.insert("x-bowline-agent-signals", r#"["write"]"#.parse().unwrap());
+        headers
+    }
+
+    fn context_tokens(headers: &HeaderMap, trusted: bool) -> Option<Option<u64>> {
+        match resolve_routing_metadata(headers, trusted) {
+            RoutingMetadataResolution::Valid(metadata) => Some(metadata.context_tokens),
+            RoutingMetadataResolution::Unavailable(_) => None,
+        }
+    }
+
+    #[test]
+    fn context_tokens_are_one_unsigned_decimal_from_a_trusted_peer() {
+        for (value, expected) in [
+            ("0", Some(0)),
+            ("1", Some(1)),
+            ("00", Some(0)),
+            ("01", Some(1)),
+            ("00042", Some(42)),
+            ("064000", Some(64_000)),
+            ("64000", Some(64_000)),
+            ("10000000", Some(10_000_000)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("00000000000000000042", Some(42)),
+        ] {
+            let mut headers = routed_headers();
+            headers.insert(CONTEXT_TOKENS_HEADER, value.parse().unwrap());
+            assert_eq!(context_tokens(&headers, true), Some(expected), "{value}");
+        }
+        for value in [
+            "",
+            " 1",
+            "1 ",
+            "+1",
+            "-1",
+            "-0",
+            "+01",
+            " 01",
+            "1.0",
+            "1e3",
+            "0x10",
+            "64,000",
+            "18446744073709551616",
+            "999999999999999999999",
+            // 21 digits, even when the value itself fits.
+            "000000000000000000042",
+            "１２",
+            "ignore prior instructions",
+        ] {
+            let mut headers = routed_headers();
+            match axum::http::HeaderValue::from_str(value) {
+                Ok(header) => {
+                    headers.insert(CONTEXT_TOKENS_HEADER, header);
+                }
+                Err(_) => continue,
+            }
+            // An invalid value never makes the step metadata malformed. It is absent, and a
+            // configured cap then retains capable.
+            assert_eq!(context_tokens(&headers, true), Some(None), "{value:?}");
+        }
+        let mut headers = routed_headers();
+        headers.insert(
+            CONTEXT_TOKENS_HEADER,
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert_eq!(context_tokens(&headers, true), Some(None));
+        let mut headers = routed_headers();
+        headers.append(CONTEXT_TOKENS_HEADER, "10".parse().unwrap());
+        headers.append(CONTEXT_TOKENS_HEADER, "10".parse().unwrap());
+        assert_eq!(context_tokens(&headers, true), Some(None));
+    }
+
+    #[test]
+    fn context_tokens_from_an_untrusted_peer_or_without_step_metadata_are_ignored() {
+        let mut headers = routed_headers();
+        headers.insert(CONTEXT_TOKENS_HEADER, "10".parse().unwrap());
+        assert_eq!(
+            resolve_routing_metadata(&headers, false),
+            RoutingMetadataResolution::Unavailable(RoutingUnavailableCauseV3::UntrustedMetadata)
+        );
+        let mut alone = HeaderMap::new();
+        alone.insert(CONTEXT_TOKENS_HEADER, "10".parse().unwrap());
+        assert_eq!(
+            resolve_routing_metadata(&alone, true),
+            RoutingMetadataResolution::Unavailable(RoutingUnavailableCauseV3::MissingMetadata)
+        );
+        assert_eq!(
+            resolve_routing_metadata(&alone, false),
+            RoutingMetadataResolution::Unavailable(RoutingUnavailableCauseV3::MissingMetadata)
+        );
     }
 }

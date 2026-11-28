@@ -1517,6 +1517,7 @@ async fn controlled_enforcement_response(
         }
     };
     let mut routing = None;
+    let mut candidate_dispatch_mark = None;
     if let Some(profile) = runtime.validated.routing_profile_for_route(&route.route_id) {
         let (routing_store, routing_startup_unavailable) = runtime.routing_snapshot();
         let selected = match (routing_metadata, routing_store.as_ref()) {
@@ -1525,13 +1526,14 @@ async fn controlled_enforcement_response(
                     return Some(evidence_unavailable_response());
                 };
                 store
-                    .decide_with_source(
+                    .decide_with_context(
                         &metadata.task_id,
                         metadata.step_id,
                         &route_digest,
                         profile,
                         metadata.signals.clone(),
                         bowline_core::ledger::RoutingDecisionSourceV3::TrustedImmediatePeer,
+                        metadata.context_tokens,
                     )
                     .map_err(|error| {
                         error.unavailable_cause().unwrap_or(
@@ -1561,9 +1563,8 @@ async fn controlled_enforcement_response(
                     step_id: decision.step_id,
                     semantic_target: decision.target,
                     reason: decision.reason,
-                    // A replay preserves the source that first committed the durable decision.
-                    // In particular, an API-created decision remains LocalDecisionApi when the
-                    // inference path later replays it.
+                    // A replay matches only a decision committed by the same source, so this is
+                    // always the inference path. A step the decision API committed conflicts.
                     source: decision.source,
                 });
                 if decision.target == bowline_core::routing::RoutingTarget::Capable
@@ -1572,6 +1573,14 @@ async fn controlled_enforcement_response(
                         .is_err()
                 {
                     return Some(evidence_unavailable_response());
+                }
+                if decision.target == bowline_core::routing::RoutingTarget::Efficient {
+                    candidate_dispatch_mark =
+                        routing_store.as_ref().map(|store| CandidateDispatchMark {
+                            store: Arc::clone(store),
+                            task_ref: decision.task_ref.clone(),
+                            step_id: decision.step_id,
+                        });
                 }
             }
             Err(cause) => {
@@ -1790,6 +1799,7 @@ async fn controlled_enforcement_response(
                         candidate_permit,
                         pending_shadow.take(),
                         request_facts,
+                        candidate_dispatch_mark,
                     )
                     .await,
                 ),
@@ -1822,6 +1832,22 @@ async fn controlled_enforcement_response(
                 }
             }
         }
+    }
+}
+
+/// The routing step whose `efficient` decision a candidate dispatch carries. Only the candidate
+/// arm of an authority-granting route reaches it, and only a successful candidate response marks
+/// the step as dispatched, so an advisory, bypassed, or fail-closed step never warms the guard.
+struct CandidateDispatchMark {
+    store: Arc<RoutingStateStore>,
+    task_ref: String,
+    step_id: u64,
+}
+
+impl CandidateDispatchMark {
+    fn record(self) {
+        self.store
+            .record_candidate_dispatch(&self.task_ref, self.step_id);
     }
 }
 
@@ -1940,6 +1966,7 @@ async fn dispatch_candidate_reservation(
     candidate_permit: CandidatePermit,
     pending_shadow: Option<PendingShadow>,
     request_facts: RequestFacts,
+    candidate_dispatch_mark: Option<CandidateDispatchMark>,
 ) -> Response<Body> {
     let selected_supply_id = reservation.decision().selected_supply_id.clone();
     let circuit_before = reservation.decision().selection_facts.circuit_before;
@@ -1959,6 +1986,7 @@ async fn dispatch_candidate_reservation(
                 Some(candidate_permit),
                 pending_shadow,
                 request_facts,
+                candidate_dispatch_mark,
             )
             .await
         }
@@ -2036,6 +2064,7 @@ async fn dispatch_authorized_target(
         candidate_permit,
         pending_shadow,
         request_facts,
+        None,
     )
     .await
 }
@@ -2055,6 +2084,7 @@ async fn dispatch_pre_authorized_target(
     candidate_permit: Option<CandidatePermit>,
     pending_shadow: Option<PendingShadow>,
     request_facts: RequestFacts,
+    candidate_dispatch_mark: Option<CandidateDispatchMark>,
 ) -> Response<Body> {
     match target {
         PlanTarget::None => {
@@ -2173,6 +2203,11 @@ async fn dispatch_pre_authorized_target(
             match sent {
                 Ok(sent) => {
                     let status = sent.response.status();
+                    if status.is_success() {
+                        if let Some(mark) = candidate_dispatch_mark {
+                            mark.record();
+                        }
+                    }
                     let expected_response_bytes = sent.response.content_length();
                     let mut builder = Response::builder().status(status);
                     for (name, value) in sent.response.headers() {
@@ -3478,6 +3513,7 @@ mod tests {
             exploration_threshold: 2,
             progress_threshold: 1,
             default_target: bowline_core::routing::RoutingTarget::Capable,
+            cache_guard: None,
         };
         use bowline_core::ledger::{
             AuthorityRoutingBindingV3, RoutingDecisionSourceV3, RoutingUnavailableCauseV3,

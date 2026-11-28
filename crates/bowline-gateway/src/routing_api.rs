@@ -78,6 +78,9 @@ struct DecisionRequest {
     task_id: String,
     step_id: u64,
     signals: Vec<RoutingSignal>,
+    /// Optional trusted context size. It matters only for a profile with a context cap.
+    #[serde(default)]
+    context_tokens: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -184,13 +187,14 @@ async fn decision(State(state): State<RoutingApiState>, request: Request) -> Res
                 .unwrap_or(RoutingUnavailableCauseV3::StartupUnavailable),
         );
     };
-    let decision = match store.decide_with_source(
+    let decision = match store.decide_with_context(
         &request.task_id,
         request.step_id,
         &route.route_digest,
         &route.profile,
         request.signals,
         RoutingDecisionSourceV3::LocalDecisionApi,
+        request.context_tokens,
     ) {
         Ok(decision) => decision,
         Err(RoutingStateError::StepConflict) => {
@@ -284,6 +288,12 @@ mod tests {
     use bowline_core::routing::{RoutingTarget, StageProfileKind};
 
     fn test_state() -> (RoutingApiState, tempfile::TempDir) {
+        test_state_with(None)
+    }
+
+    fn test_state_with(
+        cache_guard: Option<bowline_core::routing::StageCacheGuard>,
+    ) -> (RoutingApiState, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let profile = bowline_core::routing::StageRoutingProfile {
             profile_id: "stage-main".into(),
@@ -293,6 +303,7 @@ mod tests {
             exploration_threshold: 2,
             progress_threshold: 1,
             default_target: RoutingTarget::Capable,
+            cache_guard,
         };
         let state = RoutingApiState {
             expected_authorization: Arc::from("Bearer routing-test-secret"),
@@ -383,6 +394,80 @@ mod tests {
         assert_eq!(value["authority"], "advisory-only");
         assert!(!body.contains("routing-test-secret"));
         assert!(!body.contains("task-1"));
+    }
+
+    #[tokio::test]
+    async fn a_context_cap_retains_capable_unless_the_request_carries_a_bounded_context() {
+        let guard = bowline_core::routing::StageCacheGuard {
+            max_switches_per_task: 4,
+            min_dwell_steps: 1,
+            max_switch_context_tokens: Some(1_000),
+            min_break_even_steps: None,
+        };
+        let (state, _directory) = test_state_with(Some(guard));
+        let request = |task: &str, context: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "schema_version": 1,
+                "route_id": "route-main",
+                "task_id": task,
+                "step_id": 1,
+                "signals": ["write"]
+            });
+            if !context.is_null() {
+                value["context_tokens"] = context;
+            }
+            value.to_string().into_bytes()
+        };
+        for (task, context) in [
+            ("missing", serde_json::Value::Null),
+            ("oversized", serde_json::json!(1_001)),
+        ] {
+            let (status, body) = call(
+                state.clone(),
+                Some("Bearer routing-test-secret"),
+                request(task, context),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{task}");
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["target"], "capable", "{task}");
+            assert_eq!(value["reason"], "switch-context-too-large", "{task}");
+            assert_eq!(value["selected_supply_id"], "capable", "{task}");
+        }
+        let (status, body) = call(
+            state.clone(),
+            Some("Bearer routing-test-secret"),
+            request("within", serde_json::json!(1_000)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["target"], "efficient");
+        assert_eq!(value["reason"], "recent-progress");
+        // The context size is part of the replay identity under a cap.
+        let (status, body) = call(
+            state.clone(),
+            Some("Bearer routing-test-secret"),
+            request("within", serde_json::json!(999)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, r#"{"error":"step_conflict"}"#);
+        for invalid in [
+            serde_json::json!("1000"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+        ] {
+            let (status, body) = call(
+                state.clone(),
+                Some("Bearer routing-test-secret"),
+                request("invalid", invalid.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+            assert_eq!(body, r#"{"error":"invalid_request"}"#);
+        }
     }
 
     #[tokio::test]

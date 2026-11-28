@@ -2573,4 +2573,62 @@ routes:
         let validated = config.validate().expect("routing example validates");
         assert!(validated.routing_profile_for_route("chat-stage").is_some());
     }
+
+    fn guarded_source(guard: &str) -> String {
+        v2_source().replace(
+            "    default_target: capable\n",
+            &format!("    default_target: capable\n    cache_guard:\n{guard}"),
+        )
+    }
+
+    #[test]
+    fn a_v2_profile_accepts_a_strict_optional_cache_guard() {
+        let plain = EnforcementConfig::from_yaml(v2_source())
+            .unwrap()
+            .validate()
+            .unwrap();
+        let guarded = EnforcementConfig::from_yaml(&guarded_source(
+            "      max_switches_per_task: 2\n      min_dwell_steps: 3\n      max_switch_context_tokens: 64000\n      min_break_even_steps: 4\n",
+        ))
+        .unwrap()
+        .validate()
+        .unwrap();
+        assert_ne!(plain.normalized_digest(), guarded.normalized_digest());
+        let minimal = EnforcementConfig::from_yaml(&guarded_source(
+            "      max_switches_per_task: 1\n      min_dwell_steps: 1\n",
+        ))
+        .unwrap()
+        .validate()
+        .unwrap();
+        assert_ne!(plain.normalized_digest(), minimal.normalized_digest());
+        for invalid in [
+            "      max_switches_per_task: 0\n      min_dwell_steps: 1\n",
+            "      max_switches_per_task: 65\n      min_dwell_steps: 1\n",
+            "      max_switches_per_task: 1\n      min_dwell_steps: 0\n",
+            "      max_switches_per_task: 1\n      min_dwell_steps: 65\n",
+            "      max_switches_per_task: 1\n      min_dwell_steps: 1\n      max_switch_context_tokens: 0\n",
+            "      max_switches_per_task: 1\n      min_dwell_steps: 1\n      max_switch_context_tokens: 10000001\n",
+            "      max_switches_per_task: 1\n      min_dwell_steps: 1\n      min_break_even_steps: 0\n",
+            "      max_switches_per_task: 1\n      min_dwell_steps: 1\n      min_break_even_steps: 65\n",
+        ] {
+            let source = guarded_source(invalid);
+            assert!(
+                EnforcementConfig::from_yaml(&source)
+                    .unwrap()
+                    .validate()
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+        for unparseable in [
+            "      max_switches_per_task: 1\n      min_dwell_steps: 1\n      learned_policy: true\n",
+            "      max_switches_per_task: -1\n      min_dwell_steps: 1\n",
+            "      min_dwell_steps: 1\n",
+        ] {
+            assert!(
+                EnforcementConfig::from_yaml(&guarded_source(unparseable)).is_err(),
+                "{unparseable}"
+            );
+        }
+    }
 }
