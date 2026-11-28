@@ -31,7 +31,7 @@ use bowline_core::{
     report::ReportDimensions,
     run::{RunManifest, RunStore},
     supply::{Registry, SupplyClass},
-    traffic::ProtocolKind,
+    traffic::{ObservationSource, ProtocolKind},
 };
 use clap::{Args as ClapArgs, Subcommand};
 use serde::Serialize;
@@ -221,11 +221,8 @@ fn prepare(args: &InputArgs) -> Result<Prepared> {
         .context("unknown traffic run")?;
     let traffic = SegmentedLedger::read_authoritative_run(&config.ledger_dir, &traffic_manifest)
         .context("traffic run integrity mismatch")?;
-    let records = traffic
-        .iter()
-        .filter(|r| r.ts_ms >= analysis.window_start_ms && r.ts_ms < analysis.window_end_ms)
-        .map(decision_to_economics)
-        .collect::<Result<Vec<_>>>()?;
+    let records =
+        collect_economics_records(&traffic, analysis.window_start_ms, analysis.window_end_ms)?;
     let traffic_records_digest = canonical_traffic_records_digest(&records)?;
     let traffic_integrity = traffic_manifest.clean_shutdown
         && traffic_manifest.writer_healthy
@@ -401,6 +398,24 @@ fn prepare(args: &InputArgs) -> Result<Prepared> {
         analysis_digest,
         config_digest,
     })
+}
+
+fn collect_economics_records(
+    traffic: &[DecisionRecord],
+    window_start_ms: u64,
+    window_end_ms: u64,
+) -> Result<Vec<EconomicsRecord>> {
+    // Advisory placement API records are not observed proxy/passive inference traffic; they carry
+    // `IncompleteObservation` coverage by construction and must not block inference economics.
+    traffic
+        .iter()
+        .filter(|r| {
+            r.observation_source != ObservationSource::PlacementApi
+                && r.ts_ms >= window_start_ms
+                && r.ts_ms < window_end_ms
+        })
+        .map(decision_to_economics)
+        .collect()
 }
 
 fn decision_to_economics(record: &DecisionRecord) -> Result<EconomicsRecord> {
@@ -644,5 +659,75 @@ mod filesystem_tests {
         .unwrap();
         assert_eq!(bytes, b"original");
         assert_eq!(fs::read(&original).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn placement_api_records_are_excluded_from_economics_traffic() {
+        use bowline_core::{
+            decision::Decision, ledger::ActualOutcome, policy::WorkloadIdentity, supply::TaskClass,
+            traffic::CoverageStatus,
+        };
+
+        let make_record = |id: &str,
+                           sequence: u64,
+                           source: ObservationSource,
+                           coverage: CoverageStatus| DecisionRecord {
+            id: id.into(),
+            ts_ms: 1_500,
+            run_id: Some("run-1".into()),
+            sequence: Some(sequence),
+            accounting_truncated: false,
+            protocol: ProtocolKind::ChatCompletions,
+            observation_source: source,
+            coverage_status: coverage,
+            coverage_reason: None,
+            identity: WorkloadIdentity {
+                api_key_digest: None,
+                route: "/v1/chat/completions".into(),
+                app: Some("coding-agent".into()),
+                tags: vec![],
+            },
+            decision: Decision {
+                task_class: TaskClass::Mechanical,
+                floor: 0.7,
+                policy_digest:
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+                feasible_ids: vec!["public/frontier".into()],
+                shadow: None,
+            },
+            actual: ActualOutcome {
+                upstream: "http://127.0.0.1:9".into(),
+                supply_id: Some("public/frontier".into()),
+                model: Some("frontier".into()),
+                status: 200,
+                streamed: false,
+                latency_ms: 120,
+                input_tokens: Some(100),
+                output_tokens: Some(50),
+                usage_source: UsageSource::Observed,
+                est_cost_usd: Some(0.001),
+                attribution_status: Default::default(),
+                attribution_source: Default::default(),
+                attribution_reference: None,
+                attribution_reason: None,
+            },
+        };
+
+        let inline = make_record(
+            "rec-inline",
+            1,
+            ObservationSource::Inline,
+            CoverageStatus::Supported,
+        );
+        let placement = make_record(
+            "rec-placement",
+            2,
+            ObservationSource::PlacementApi,
+            CoverageStatus::IncompleteObservation,
+        );
+        let collected = collect_economics_records(&[inline, placement], 1_000, 2_000).unwrap();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].id, "rec-inline");
+        assert_eq!(collected[0].coverage_status, CoverageStatus::Supported);
     }
 }

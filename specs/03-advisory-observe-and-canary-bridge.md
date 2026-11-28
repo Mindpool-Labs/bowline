@@ -1,6 +1,6 @@
 # Bowline Spec 03: Observe-Only Advisory Adapter (`tack-v1`) & Offline Canary Pre-Judge
 
-> **Status:** Draft Specification (v0.2)
+> **Status:** Implemented Specification (v0.2)
 > **Scope:** `crates/bowline-gateway/src/switchyard_observe.rs` (generalization), `crates/bowline-core/src/config.rs`, `crates/bowline-gateway/src/canary.rs`, `crates/bowline-gateway/src/judge.rs`
 > **Problem Statement:**
 > 1. Bowline's current observe-only challenger (`switchyard_observe`) targets NVIDIA NeMo Relay 0.6.0's experimental Switchyard API, which NVIDIA removes in NeMo Relay 0.8.

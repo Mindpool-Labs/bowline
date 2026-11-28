@@ -1,6 +1,6 @@
 # Bowline Spec 04: Standalone Placement & Stage Decision API
 
-> **Status:** Draft Specification (v0.2–v0.3)
+> **Status:** Implemented Specification (v0.2)
 > **Scope:** `crates/bowline-core/src/decision.rs`, `crates/bowline-gateway/src/routing_api.rs`, `integrations/` (Envoy / LiteLLM)
 > **Problem Statement:** Bowline's positioning states that existing control planes, gateways, and routers execute Bowline's decisions rather than being replaced by Bowline. In v0.1, however, live policy/placement decisions only run inside Bowline's own OpenAI-compatible HTTP proxy, and `POST /v1/routing/decision` covers stage routing only.
 
