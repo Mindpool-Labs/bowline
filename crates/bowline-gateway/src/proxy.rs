@@ -476,7 +476,36 @@ async fn cleanup_failed_activation(
     shutdown_result.context("failed to close partial activation writer")
 }
 
+/// The placement inputs of the routing listener: the loaded policy, registry, floors, and owned
+/// costs, and the managed writer whose run binds them. `None` without a managed writer or without
+/// provenance from the exact loaded sources.
+fn placement_context(
+    runtime: &GatewayRuntime,
+) -> anyhow::Result<Option<crate::routing_api::PlacementContext>> {
+    let Some(recording) = runtime.recording.as_deref() else {
+        return Ok(None);
+    };
+    let (RecordingWriter::Managed(writer), Some(provenance)) =
+        (&recording.writer, recording.provenance.as_ref())
+    else {
+        return Ok(None);
+    };
+    crate::routing_api::PlacementContext::new(
+        Arc::new(recording.policy.clone()),
+        Arc::new(recording.registry.clone()),
+        provenance.registry_digest(),
+        recording.floors.clone(),
+        recording.owned_costs.clone(),
+        writer.clone(),
+    )
+    .map(Some)
+    .context("placement inputs do not match the managed writer run")
+}
+
 impl GatewayState {
+    /// With routing enforcement, the listener serves stage routing and, when a managed writer is
+    /// active, placement. Without routing enforcement, it serves placement only, and a managed
+    /// writer is required.
     pub(crate) fn routing_api_state(
         &self,
         authorization_env: &str,
@@ -488,17 +517,24 @@ impl GatewayState {
             .as_ref()
             .cloned()
             .context("routing runtime is inactive")?;
-        let enforcement = runtime
-            .enforcement
-            .as_ref()
-            .context("routing enforcement is unavailable")?;
+        let placement = placement_context(&runtime)?;
+        let Some(enforcement) = runtime.enforcement.as_ref() else {
+            let placement = placement.context(
+                "routing listener without routing enforcement requires a managed recording writer for placement",
+            )?;
+            return RoutingApiState::placement_only(authorization_env, placement);
+        };
         let (routing_state, routing_startup_unavailable) = enforcement.routing_snapshot();
-        RoutingApiState::from_validated(
+        let state = RoutingApiState::from_validated(
             &enforcement.validated,
             authorization_env,
             routing_state,
             routing_startup_unavailable,
-        )
+        )?;
+        Ok(match placement {
+            Some(placement) => state.with_placement(placement),
+            None => state,
+        })
     }
     pub fn new(upstream_base: impl Into<String>, deps: GatewayDeps) -> Self {
         let runtime = RuntimeConfig::default();

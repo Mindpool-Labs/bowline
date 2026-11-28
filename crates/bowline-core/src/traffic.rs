@@ -22,6 +22,9 @@ pub enum ObservationSource {
     #[default]
     Inline,
     Passive,
+    /// An advisory placement API decision. No request was dispatched, so the record is not an
+    /// inference observation.
+    PlacementApi,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

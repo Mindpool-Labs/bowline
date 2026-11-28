@@ -2635,6 +2635,7 @@ pub fn render_markdown(r: &ShadowReport) -> String {
     for (source, label) in [
         (ObservationSource::Inline, "inline"),
         (ObservationSource::Passive, "passive"),
+        (ObservationSource::PlacementApi, "placement-api"),
     ] {
         out.push_str(&format!(
             "  - {label}: {}\n",
@@ -2820,20 +2821,34 @@ struct CostSample {
     confidence: Confidence,
 }
 
-fn supported_evidence(record: &DecisionRecord) -> bool {
-    record.coverage_status == CoverageStatus::Supported && record.protocol.is_supported()
+/// An advisory placement record carries a decision but no dispatched request.
+fn advisory_placement(record: &DecisionRecord) -> bool {
+    record.observation_source == ObservationSource::PlacementApi
 }
 
+fn supported_evidence(record: &DecisionRecord) -> bool {
+    !advisory_placement(record)
+        && record.coverage_status == CoverageStatus::Supported
+        && record.protocol.is_supported()
+}
+
+/// Advisory placement records appear only in `by_source`. They are not inference records, so
+/// they do not change the inference totals or make coverage incomplete.
 fn protocol_coverage(records: &[DecisionRecord]) -> ProtocolCoverage {
     let mut by_protocol = BTreeMap::new();
     let mut by_source = BTreeMap::new();
     let mut by_status = BTreeMap::new();
     let mut by_reason = BTreeMap::new();
+    let mut total_inference_records = 0_u64;
     let mut supported_records = 0_u64;
 
     for record in records {
-        *by_protocol.entry(record.protocol).or_default() += 1;
         *by_source.entry(record.observation_source).or_default() += 1;
+        if advisory_placement(record) {
+            continue;
+        }
+        total_inference_records += 1;
+        *by_protocol.entry(record.protocol).or_default() += 1;
         *by_status.entry(record.coverage_status).or_default() += 1;
         if let Some(reason) = &record.coverage_reason {
             *by_reason.entry(reason.clone()).or_default() += 1;
@@ -2841,7 +2856,6 @@ fn protocol_coverage(records: &[DecisionRecord]) -> ProtocolCoverage {
         supported_records += u64::from(supported_evidence(record));
     }
 
-    let total_inference_records = records.len() as u64;
     let unsupported_records = total_inference_records.saturating_sub(supported_records);
     ProtocolCoverage {
         total_inference_records,
@@ -2857,7 +2871,7 @@ fn protocol_coverage(records: &[DecisionRecord]) -> ProtocolCoverage {
 
 fn attribution_section(records: &[DecisionRecord]) -> AttributionSection {
     let mut by_observation_source = BTreeMap::new();
-    for record in records {
+    for record in records.iter().filter(|record| !advisory_placement(record)) {
         by_observation_source
             .entry(record.observation_source)
             .or_insert_with(AttributionStatusCounts::default)

@@ -1,0 +1,20 @@
+# Synthetic schema-v2 routing configuration. It contains no credentials or generated evidence.
+# The route supplies are entries of registry.json: capable is public/frontier, efficient is local/qwen.
+version: 2
+global_candidate_in_flight: 1
+kill_switch: { trust_root: /private/bowline-kill, relative_path: state }
+actuators: []
+routing_profiles:
+  - profile_id: stage-main
+    kind: stage
+    recent_window: 4
+    error_threshold: 2
+    exploration_threshold: 2
+    progress_threshold: 1
+    default_target: capable
+    cache_guard:
+      max_switches_per_task: 4
+      min_dwell_steps: 1
+      max_switch_context_tokens: 64000
+routes:
+  - { route_id: chat-stage, method: POST, path: /v1/chat/completions, protocol: chat-completions, mode: observe, rollout_ppm: 0, actual_supply_id: public/frontier, promoted_supply_id: local/qwen, routing_profile_id: stage-main }

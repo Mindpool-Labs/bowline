@@ -59,26 +59,69 @@ pub fn decide(
     est_output_tokens: u64,
     owned_costs: &OwnedCostCatalog,
 ) -> Decision {
+    decide_explained(
+        bundle,
+        registry,
+        floors,
+        identity,
+        declared_task_class,
+        est_input_tokens,
+        est_output_tokens,
+        owned_costs,
+    )
+    .0
+}
+
+/// Why `decide` produced no shadow placement. Each value names the first filter of the
+/// allocator that left no candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnplaceableReason {
+    NoPolicyFeasibleSupply,
+    NoAvailableSupply,
+    NoSupplyClearsFloor,
+    NoModeledCost,
+}
+
+/// `decide`, plus the reason for an empty `shadow`. One pass of the allocator computes both, so
+/// the reason cannot drift from the placement. The reason is `None` exactly when `shadow` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_explained(
+    bundle: &PolicyBundle,
+    registry: &Registry,
+    floors: &QualityFloors,
+    identity: &WorkloadIdentity,
+    declared_task_class: Option<TaskClass>,
+    est_input_tokens: u64,
+    est_output_tokens: u64,
+    owned_costs: &OwnedCostCatalog,
+) -> (Decision, Option<UnplaceableReason>) {
     let task_class = declared_task_class.unwrap_or_else(|| bundle.task_class_for(identity));
     let floor = floors.floor_for(task_class);
     let feasible = bundle.feasible(identity, registry);
     let feasible_ids = feasible.iter().map(|entry| entry.id.clone()).collect();
-    let shadow = choose_shadow(
+    let (shadow, unplaceable) = match choose_shadow(
         &feasible,
         task_class,
         floor,
         est_input_tokens,
         est_output_tokens,
         owned_costs,
-    );
+    ) {
+        Ok(placement) => (Some(placement), None),
+        Err(reason) => (None, Some(reason)),
+    };
 
-    Decision {
-        policy_digest: bundle.digest().to_string(),
-        task_class,
-        feasible_ids,
-        floor,
-        shadow,
-    }
+    (
+        Decision {
+            policy_digest: bundle.digest().to_string(),
+            task_class,
+            feasible_ids,
+            floor,
+            shadow,
+        },
+        unplaceable,
+    )
 }
 
 pub fn est_cost_usd(price: &Price, input_tokens: u64, output_tokens: u64) -> f64 {
@@ -88,6 +131,8 @@ pub fn est_cost_usd(price: &Price, input_tokens: u64, output_tokens: u64) -> f64
     (input_mtok * price.input_per_mtok_usd) + (output_mtok * price.output_per_mtok_usd)
 }
 
+/// The lowest modeled cost among available supplies that clear the floor. Ties break on the
+/// supply id. On no placement, returns the first filter that left no candidate.
 fn choose_shadow(
     feasible: &[&SupplyEntry],
     task_class: TaskClass,
@@ -95,24 +140,41 @@ fn choose_shadow(
     est_input_tokens: u64,
     est_output_tokens: u64,
     owned_costs: &OwnedCostCatalog,
-) -> Option<Placement> {
-    feasible
-        .iter()
-        .filter(|entry| entry.available != Some(false))
-        .filter(|entry| entry.ratings.get(&task_class).copied().unwrap_or(0.0) >= floor)
-        .filter_map(|entry| {
-            entry_est_cost(entry, est_input_tokens, est_output_tokens, owned_costs)
-                .map(|cost| (*entry, cost))
-        })
-        .min_by(|(left, left_cost), (right, right_cost)| {
-            left_cost
-                .total_cmp(right_cost)
-                .then_with(|| left.id.cmp(&right.id))
-        })
-        .map(|(entry, est_cost_usd)| Placement {
+) -> Result<Placement, UnplaceableReason> {
+    let mut any_available = false;
+    let mut any_clearing = false;
+    let mut best: Option<(&SupplyEntry, f64)> = None;
+    for entry in feasible {
+        if entry.available == Some(false) {
+            continue;
+        }
+        any_available = true;
+        if entry.ratings.get(&task_class).copied().unwrap_or(0.0) < floor {
+            continue;
+        }
+        any_clearing = true;
+        let Some(cost) = entry_est_cost(entry, est_input_tokens, est_output_tokens, owned_costs)
+        else {
+            continue;
+        };
+        if best.is_none_or(|(best_entry, best_cost)| {
+            cost.total_cmp(&best_cost)
+                .then_with(|| entry.id.cmp(&best_entry.id))
+                .is_lt()
+        }) {
+            best = Some((*entry, cost));
+        }
+    }
+    match best {
+        Some((entry, est_cost_usd)) => Ok(Placement {
             supply_id: entry.id.clone(),
             est_cost_usd: Some(est_cost_usd),
-        })
+        }),
+        None if feasible.is_empty() => Err(UnplaceableReason::NoPolicyFeasibleSupply),
+        None if !any_available => Err(UnplaceableReason::NoAvailableSupply),
+        None if !any_clearing => Err(UnplaceableReason::NoSupplyClearsFloor),
+        None => Err(UnplaceableReason::NoModeledCost),
+    }
 }
 
 fn entry_est_cost(
@@ -607,6 +669,92 @@ rules:
         let shadow = decision.shadow.expect("priced supply should win");
         assert_eq!(shadow.supply_id, "frontier/api");
         assert_eq!(shadow.est_cost_usd, Some(2.0));
+    }
+
+    #[test]
+    fn unplaceable_reason_names_the_first_filter_that_left_no_candidate() {
+        let mechanical = allow_all_policy(Some(TaskClass::Mechanical));
+        let reason = |bundle: &PolicyBundle, registry: &Registry| {
+            let (decision, reason) = decide_explained(
+                bundle,
+                registry,
+                &QualityFloors::default(),
+                &identity(),
+                None,
+                1_000,
+                1_000,
+                &OwnedCostCatalog::default(),
+            );
+            let plain = decide(
+                bundle,
+                registry,
+                &QualityFloors::default(),
+                &identity(),
+                None,
+                1_000,
+                1_000,
+                &OwnedCostCatalog::default(),
+            );
+            assert_eq!(
+                serde_json::to_value(&decision).unwrap(),
+                serde_json::to_value(&plain).unwrap()
+            );
+            assert_eq!(decision.shadow.is_none(), reason.is_some());
+            reason
+        };
+        let owned_only = registry(vec![entry("local/owned", SupplyClass::Owned, None, 0.99)]);
+        assert_eq!(
+            reason(&public_only_policy(), &owned_only),
+            Some(UnplaceableReason::NoPolicyFeasibleSupply)
+        );
+        let mut unavailable = entry(
+            "frontier/down",
+            SupplyClass::PublicApi,
+            Some(price(1.0, 1.0)),
+            0.9,
+        );
+        unavailable.available = Some(false);
+        assert_eq!(
+            reason(&mechanical, &registry(vec![unavailable.clone()])),
+            Some(UnplaceableReason::NoAvailableSupply)
+        );
+        let below = entry(
+            "frontier/weak",
+            SupplyClass::PublicApi,
+            Some(price(1.0, 1.0)),
+            0.1,
+        );
+        assert_eq!(
+            reason(&mechanical, &registry(vec![below.clone()])),
+            Some(UnplaceableReason::NoSupplyClearsFloor)
+        );
+        // A later supply that fails an earlier filter does not lower the reason.
+        for entries in [
+            vec![below.clone(), unavailable.clone()],
+            vec![unavailable.clone(), below.clone()],
+        ] {
+            assert_eq!(
+                reason(&mechanical, &registry(entries)),
+                Some(UnplaceableReason::NoSupplyClearsFloor)
+            );
+        }
+        assert_eq!(
+            reason(&mechanical, &owned_only),
+            Some(UnplaceableReason::NoModeledCost)
+        );
+        let mut mixed = owned_only.clone();
+        mixed.entries.extend([below, unavailable]);
+        assert_eq!(
+            reason(&mechanical, &mixed),
+            Some(UnplaceableReason::NoModeledCost)
+        );
+        let placed = registry(vec![entry(
+            "frontier/ok",
+            SupplyClass::PublicApi,
+            Some(price(1.0, 1.0)),
+            0.9,
+        )]);
+        assert_eq!(reason(&mechanical, &placed), None);
     }
 
     #[test]

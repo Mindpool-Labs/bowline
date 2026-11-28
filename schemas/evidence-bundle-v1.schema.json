@@ -85,7 +85,8 @@
     "observationSource": {
       "enum": [
         "inline",
-        "passive"
+        "passive",
+        "placement-api"
       ]
     },
     "coverageStatus": {

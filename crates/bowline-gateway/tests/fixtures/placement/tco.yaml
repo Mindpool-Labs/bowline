@@ -1,0 +1,8 @@
+# Synthetic owned-supply TCO inputs: 0.4 USD per million tokens.
+version: 2
+supplies:
+  local/qwen:
+    monthly_amortization_usd: 300
+    monthly_power_usd: 50
+    monthly_ops_usd: 50
+    monthly_capacity_mtok: 1000
