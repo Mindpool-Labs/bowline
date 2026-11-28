@@ -1578,8 +1578,7 @@ async fn controlled_enforcement_response(
                     candidate_dispatch_mark =
                         routing_store.as_ref().map(|store| CandidateDispatchMark {
                             store: Arc::clone(store),
-                            task_ref: decision.task_ref.clone(),
-                            step_id: decision.step_id,
+                            decision: decision.clone(),
                         });
                 }
             }
@@ -1840,14 +1839,13 @@ async fn controlled_enforcement_response(
 /// the step as dispatched, so an advisory, bypassed, or fail-closed step never warms the guard.
 struct CandidateDispatchMark {
     store: Arc<RoutingStateStore>,
-    task_ref: String,
-    step_id: u64,
+    /// The exact decision, so a confirmation binds to its task lifetime and decision digest.
+    decision: crate::routing_state::RoutingStoredDecision,
 }
 
 impl CandidateDispatchMark {
     fn record(self) {
-        self.store
-            .record_candidate_dispatch(&self.task_ref, self.step_id);
+        self.store.record_candidate_dispatch(&self.decision);
     }
 }
 
@@ -3360,11 +3358,15 @@ fn load_enforcement_runtime(
                 max_active_tasks: crate::routing_state::DEFAULT_MAX_ACTIVE_TASKS,
                 segment_bytes: crate::routing_state::DEFAULT_ROUTING_SEGMENT_BYTES,
                 max_segments: crate::routing_state::DEFAULT_ROUTING_MAX_SEGMENTS,
+                retention: crate::routing_state::RoutingRetention::RefuseAtCapacity,
             },
             |routing| RoutingStateLimits {
                 max_active_tasks: routing.max_active_tasks,
                 segment_bytes: routing.segment_bytes,
                 max_segments: routing.max_segments,
+                retention: crate::routing_state::RoutingRetention::from_config(
+                    routing.retention.as_ref(),
+                ),
             },
         );
         let routing_open = Some((config.ledger_dir.clone(), limits));
@@ -4766,6 +4768,7 @@ routes:
                 max_active_tasks: 16,
                 segment_bytes: 64 * 1024,
                 max_segments: 4,
+                retention: None,
             }),
             switchyard_observe: None,
             trusted_proxy_cidrs: vec!["127.0.0.1/32".parse().unwrap()],

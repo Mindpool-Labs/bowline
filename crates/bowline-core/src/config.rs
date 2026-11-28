@@ -73,6 +73,53 @@ pub struct RoutingApiConfig {
     pub segment_bytes: u64,
     #[serde(default = "default_routing_max_segments")]
     pub max_segments: u32,
+    /// Optional working-state retention. Absent, the store refuses new history at capacity,
+    /// exactly as before this block existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<RoutingRetentionConfig>,
+}
+
+/// Bounded retention for the routing working state. Routing state is an operational working
+/// set; the authority ledger keeps the durable decision history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingRetentionConfig {
+    #[serde(default)]
+    pub mode: RoutingRetentionMode,
+    #[serde(default = "default_routing_idle_task_ttl_ms")]
+    pub idle_task_ttl_ms: u64,
+    #[serde(default = "default_routing_compact_at_segment_ratio_ppm")]
+    pub compact_at_segment_ratio_ppm: u32,
+}
+
+impl Default for RoutingRetentionConfig {
+    fn default() -> Self {
+        Self {
+            mode: RoutingRetentionMode::default(),
+            idle_task_ttl_ms: default_routing_idle_task_ttl_ms(),
+            compact_at_segment_ratio_ppm: default_routing_compact_at_segment_ratio_ppm(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoutingRetentionMode {
+    /// Refuse new history once the task or segment budget is spent.
+    #[default]
+    RefuseAtCapacity,
+    /// Evict idle and least-recently-used tasks and compact the log into a snapshot.
+    CompactLruTtl,
+}
+
+/// The largest accepted idle-task TTL: 365 days.
+pub const MAX_ROUTING_IDLE_TASK_TTL_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+
+fn default_routing_idle_task_ttl_ms() -> u64 {
+    86_400_000
+}
+fn default_routing_compact_at_segment_ratio_ppm() -> u32 {
+    750_000
 }
 
 /// Bounded, observe-only external proposal pilot. It is never an allocation or dispatch policy.
@@ -571,6 +618,24 @@ impl Config {
                     "routing.max_segments",
                     "must be positive and within the compiled bound",
                 ));
+            }
+            if let Some(retention) = routing.retention.as_ref() {
+                if retention.idle_task_ttl_ms == 0
+                    || retention.idle_task_ttl_ms > MAX_ROUTING_IDLE_TASK_TTL_MS
+                {
+                    return Err(ConfigError::invalid(
+                        "routing.retention.idle_task_ttl_ms",
+                        "must be within 1..=31536000000",
+                    ));
+                }
+                if retention.compact_at_segment_ratio_ppm == 0
+                    || retention.compact_at_segment_ratio_ppm > 1_000_000
+                {
+                    return Err(ConfigError::invalid(
+                        "routing.retention.compact_at_segment_ratio_ppm",
+                        "must be within 1..=1000000",
+                    ));
+                }
             }
         }
         if let Some(switchyard) = self.switchyard_observe.as_ref() {
@@ -1076,6 +1141,71 @@ mod tests {
         .unwrap()
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn routing_retention_is_optional_strict_and_bounded() {
+        let routing = format!(
+            "{}\nrouting:\n  version: 1\n  listen: 127.0.0.1:8091\n  authorization_env: BOWLINE_ROUTING_AUTH\n",
+            valid_yaml()
+        );
+        let absent = Config::from_yaml(&routing).unwrap();
+        absent.validate().unwrap();
+        assert_eq!(absent.routing.as_ref().unwrap().retention, None);
+        // An absent block serializes exactly as before it existed.
+        assert!(!serde_yaml::to_string(&absent)
+            .unwrap()
+            .contains("retention"));
+
+        let empty = Config::from_yaml(&format!("{routing}  retention: {{}}\n")).unwrap();
+        empty.validate().unwrap();
+        assert_eq!(
+            empty.routing.unwrap().retention,
+            Some(RoutingRetentionConfig {
+                mode: RoutingRetentionMode::RefuseAtCapacity,
+                idle_task_ttl_ms: 86_400_000,
+                compact_at_segment_ratio_ppm: 750_000,
+            })
+        );
+
+        let compact = format!(
+            "{routing}  retention:\n    mode: compact-lru-ttl\n    idle_task_ttl_ms: 60000\n    compact_at_segment_ratio_ppm: 500000\n"
+        );
+        let parsed = Config::from_yaml(&compact).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(
+            parsed.routing.unwrap().retention.unwrap().mode,
+            RoutingRetentionMode::CompactLruTtl
+        );
+        for (from, to) in [
+            ("idle_task_ttl_ms: 60000", "idle_task_ttl_ms: 0"),
+            ("idle_task_ttl_ms: 60000", "idle_task_ttl_ms: 31536000001"),
+            (
+                "compact_at_segment_ratio_ppm: 500000",
+                "compact_at_segment_ratio_ppm: 0",
+            ),
+            (
+                "compact_at_segment_ratio_ppm: 500000",
+                "compact_at_segment_ratio_ppm: 1000001",
+            ),
+        ] {
+            assert!(
+                Config::from_yaml(&compact.replace(from, to))
+                    .unwrap()
+                    .validate()
+                    .is_err(),
+                "{to} must be rejected"
+            );
+        }
+        for invalid in [
+            compact.replace("compact-lru-ttl", "learned"),
+            compact.replace(
+                "idle_task_ttl_ms: 60000",
+                "idle_task_ttl_ms: 60000\n    task_ids: true",
+            ),
+        ] {
+            assert!(Config::from_yaml(&invalid).is_err());
+        }
     }
 
     #[test]

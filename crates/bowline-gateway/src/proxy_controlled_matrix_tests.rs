@@ -632,6 +632,7 @@ async fn real_proxy_switchyard_wire_uses_only_the_routed_binding_and_skips_unava
             max_active_tasks: 16,
             segment_bytes: 64 * 1024,
             max_segments: 4,
+            retention: crate::routing_state::RoutingRetention::RefuseAtCapacity,
         },
     )
     .unwrap()
@@ -1843,6 +1844,7 @@ async fn run_case_with_switchyard(
                             max_active_tasks: 16,
                             segment_bytes: 64 * 1024,
                             max_segments: 4,
+                            retention: crate::routing_state::RoutingRetention::RefuseAtCapacity,
                         },
                     )
                     .unwrap(),
@@ -1924,7 +1926,7 @@ async fn run_case_with_switchyard(
             case.name
         );
         if prior == GuardPrior::Dispatched {
-            store.record_candidate_dispatch(&first.task_ref, 1);
+            store.record_candidate_dispatch(&first);
         }
     }
 
