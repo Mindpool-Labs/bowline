@@ -939,6 +939,7 @@ async fn startup_paths_reject_each_sealed_provenance_mutation_before_probe_or_bi
                 state_backend: None,
                 routing: None,
                 switchyard_observe: None,
+                advisory_observe: None,
                 trusted_proxy_cidrs: Vec::new(),
                 runtime: RuntimeConfig::default(),
             };

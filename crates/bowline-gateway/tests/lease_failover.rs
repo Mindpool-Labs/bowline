@@ -234,6 +234,7 @@ fn file_config(
         }),
         routing: None,
         switchyard_observe: None,
+        advisory_observe: None,
         trusted_proxy_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
         runtime: RuntimeConfig::default(),
     }

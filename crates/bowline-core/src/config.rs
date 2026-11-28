@@ -12,6 +12,7 @@ use thiserror::Error;
 use url::{Host, Url};
 
 use crate::{
+    advisory_observe::AdvisoryObserveConfig,
     attribution::{AttributionRef, AttributionResolver, AttributionRule},
     decision::QualityFloors,
     ledger::{MAX_SEGMENTS, MAX_SEGMENT_BYTES},
@@ -53,6 +54,10 @@ pub struct Config {
     pub routing: Option<RoutingApiConfig>,
     #[serde(default)]
     pub switchyard_observe: Option<SwitchyardObserveConfig>,
+    /// Vendor-neutral observe-only advisory adapter. Mutually exclusive with
+    /// `switchyard_observe`, which it supersedes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory_observe: Option<AdvisoryObserveConfig>,
     #[serde(default = "default_trusted_proxy_cidrs")]
     pub trusted_proxy_cidrs: Vec<IpNet>,
     #[serde(default)]
@@ -701,6 +706,17 @@ impl Config {
                 ));
             }
         }
+        if let Some(advisory) = self.advisory_observe.as_ref() {
+            // Two observers on one routed step would double-count and blur which contract
+            // produced a proposal.
+            if self.switchyard_observe.is_some() {
+                return Err(ConfigError::invalid(
+                    "advisory_observe",
+                    "must not be configured together with switchyard_observe",
+                ));
+            }
+            advisory.validate()?;
+        }
         self.runtime.validate()
     }
 
@@ -736,7 +752,7 @@ impl Config {
     }
 }
 
-fn validate_secret_environment_reference(
+pub(crate) fn validate_secret_environment_reference(
     field: &'static str,
     value: &str,
 ) -> Result<(), ConfigError> {
@@ -1141,6 +1157,105 @@ mod tests {
         .unwrap()
         .validate()
         .is_err());
+    }
+
+    const ADVISORY_OBSERVE_YAML: &str = "advisory_observe:\n  version: 1\n  protocol: tack-v1\n  decision_api_url: http://127.0.0.1:9000/v1/decide\n  profile_id: stage-main\n  authorization_env: TACK_SERVER_TOKEN\n  capable_id: capable\n  efficient_id: efficient\n  observation_queue_capacity: 8\n  confidence:\n    minimum_top_probability: 0.9\n    minimum_margin: 0.25\n";
+    const SWITCHYARD_OBSERVE_YAML: &str = "switchyard_observe:\n  version: 1\n  decision_api_url: http://127.0.0.1:8081/decision\n  profile_id: stage-main\n  authorization_env: BOWLINE_SWITCHYARD_AUTH\n  capable_backend_id: capable-backend\n  efficient_backend_id: efficient-backend\n  observation_queue_capacity: 8\n";
+
+    #[test]
+    fn advisory_observe_is_optional_strict_and_validated_through_config() {
+        let absent = Config::from_yaml(&valid_yaml()).unwrap();
+        assert!(absent.advisory_observe.is_none());
+        absent.validate().unwrap();
+        // An absent block adds no serialized key, so existing configuration bytes are unchanged.
+        assert!(!serde_json::to_string(&absent)
+            .unwrap()
+            .contains("advisory_observe"));
+
+        let source = format!("{}{ADVISORY_OBSERVE_YAML}", valid_yaml());
+        let config = Config::from_yaml(&source).unwrap();
+        config.validate().unwrap();
+        let advisory = config.advisory_observe.as_ref().unwrap();
+        assert_eq!(advisory.profile_id, "stage-main");
+        assert_eq!(
+            advisory.timeout_ms,
+            crate::advisory_observe::DEFAULT_TIMEOUT_MS
+        );
+
+        assert!(Config::from_yaml(&source.replace(
+            "observation_queue_capacity: 8",
+            "observation_queue_capacity: 8\n  prompt: leaked"
+        ))
+        .is_err());
+        // Config validation runs the advisory grammar, so a bad block fails at load time.
+        let invalid =
+            Config::from_yaml(&source.replace("http://127.0.0.1:9000", "http://localhost:9000"))
+                .unwrap()
+                .validate()
+                .unwrap_err();
+        assert!(
+            matches!(
+                invalid,
+                ConfigError::InvalidField {
+                    field: "advisory_observe.decision_api_url",
+                    ..
+                }
+            ),
+            "{invalid:?}"
+        );
+    }
+
+    #[test]
+    fn advisory_and_switchyard_observe_are_mutually_exclusive() {
+        let both = format!(
+            "{}{SWITCHYARD_OBSERVE_YAML}{ADVISORY_OBSERVE_YAML}",
+            valid_yaml()
+        );
+        let error = Config::from_yaml(&both).unwrap().validate().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigError::InvalidField {
+                    field: "advisory_observe",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        for single in [SWITCHYARD_OBSERVE_YAML, ADVISORY_OBSERVE_YAML] {
+            Config::from_yaml(&format!("{}{single}", valid_yaml()))
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn advisory_authorization_env_shares_the_config_secret_reference_grammar() {
+        for value in [
+            "TACK_SERVER_TOKEN",
+            "API_KEY_2",
+            "",
+            "tack_server_token",
+            "_TACK_TOKEN",
+            "2_TACK_TOKEN",
+            "TACK-SERVER-TOKEN",
+            "TACK_SERVER",
+            &format!("TOKEN{}", "A".repeat(124)),
+        ] {
+            let source = format!(
+                "{}{}",
+                valid_yaml(),
+                ADVISORY_OBSERVE_YAML.replace("TACK_SERVER_TOKEN", &format!("'{value}'"))
+            );
+            let advisory = Config::from_yaml(&source).unwrap().validate();
+            let shared =
+                validate_secret_environment_reference("advisory_observe.authorization_env", value);
+            assert_eq!(advisory.is_ok(), shared.is_ok(), "{value:?}");
+            if let (Err(advisory), Err(shared)) = (advisory, shared) {
+                assert_eq!(advisory.to_string(), shared.to_string(), "{value:?}");
+            }
+        }
     }
 
     #[test]

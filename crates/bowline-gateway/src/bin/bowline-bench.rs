@@ -174,6 +174,7 @@ async fn spawn_gateway_with_shadow(
         state_backend: None,
         routing: None,
         switchyard_observe: None,
+        advisory_observe: None,
         trusted_proxy_cidrs: vec!["127.0.0.1/32".parse().expect("loopback CIDR")],
         runtime: RuntimeConfig::default(),
     };

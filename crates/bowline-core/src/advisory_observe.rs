@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 use crate::{
-    config::ConfigError,
+    config::{validate_secret_environment_reference, ConfigError},
     identifier::{is_bounded_identifier, is_routing_request_identifier},
 };
 
@@ -107,7 +107,10 @@ impl AdvisoryObserveConfig {
                 "capable and efficient IDs must differ",
             ));
         }
-        validate_secret_environment_reference(&self.authorization_env)?;
+        validate_secret_environment_reference(
+            "advisory_observe.authorization_env",
+            &self.authorization_env,
+        )?;
         if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
             return Err(invalid(
                 "advisory_observe.timeout_ms",
@@ -233,30 +236,6 @@ impl AdvisoryObserveConfig {
                 Ok(())
             }
         }
-    }
-}
-
-/// Mirrors the private `config::validate_secret_environment_reference` grammar.
-fn validate_secret_environment_reference(value: &str) -> Result<(), ConfigError> {
-    let valid = !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_uppercase())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-        && ["TOKEN", "KEY", "SECRET", "AUTH"]
-            .iter()
-            .any(|word| value.contains(word));
-    if valid {
-        Ok(())
-    } else {
-        Err(invalid(
-            "advisory_observe.authorization_env",
-            "must be a bounded uppercase credential environment reference",
-        ))
     }
 }
 

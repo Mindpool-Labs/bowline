@@ -69,6 +69,7 @@ async fn enforcement_requires_active_provenance_from_injected_dependencies() {
         state_backend: None,
         routing: None,
         switchyard_observe: None,
+        advisory_observe: None,
         trusted_proxy_cidrs: Vec::new(),
         runtime: RuntimeConfig::default(),
     };
@@ -1282,6 +1283,7 @@ async fn spawn_gateway_with_runtime(upstream: String, runtime: RuntimeConfig) ->
         state_backend: None,
         routing: None,
         switchyard_observe: None,
+        advisory_observe: None,
         trusted_proxy_cidrs: vec!["127.0.0.1/32".parse().expect("loopback CIDR")],
         runtime,
     };
@@ -1339,6 +1341,7 @@ async fn spawn_gateway_with_shadow(upstream: String, ledger_dir: &std::path::Pat
         state_backend: None,
         routing: None,
         switchyard_observe: None,
+        advisory_observe: None,
         trusted_proxy_cidrs: vec!["127.0.0.1/32".parse().expect("loopback CIDR")],
         runtime: RuntimeConfig::default(),
     };
@@ -1408,6 +1411,7 @@ async fn spawn_managed_gateway(
         state_backend: None,
         routing: None,
         switchyard_observe: None,
+        advisory_observe: None,
         trusted_proxy_cidrs,
         runtime,
     };
@@ -1475,6 +1479,7 @@ async fn spawn_managed_gateway_with_registry(
         state_backend: None,
         routing: None,
         switchyard_observe: None,
+        advisory_observe: None,
         trusted_proxy_cidrs: vec!["127.0.0.1/32".parse().expect("loopback CIDR")],
         runtime: RuntimeConfig::default(),
     };

@@ -1061,6 +1061,7 @@ fn parity_config(upstream: &str, root: &std::path::Path) -> Config {
         state_backend: None,
         routing: None,
         switchyard_observe: None,
+        advisory_observe: None,
         trusted_proxy_cidrs: vec!["127.0.0.0/8".parse().unwrap()],
         runtime: RuntimeConfig::default(),
     }
@@ -1854,6 +1855,7 @@ async fn run_case_with_switchyard(
         }),
         routing_open: None,
         switchyard_observe,
+        advisory_observe: None,
     });
 
     let mut held_permit = None;
