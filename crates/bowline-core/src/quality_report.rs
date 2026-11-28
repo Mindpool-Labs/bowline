@@ -562,9 +562,11 @@ pub fn render_quality_markdown(report: &QualityReport) -> String {
     output.push_str(&format!("- Expires (ms): `{}`\n", report.valid_until_ms));
     output.push_str(&format!("- Stale: `{}`\n", report.stale));
     output.push_str(&format!(
-        "- Subjective judge: `{}` (required: `{}`)\n\n",
+        "- Subjective judge: `{}` (required: `{}`)\n",
         report.subjective_judge_configured, report.subjective_judge_required
     ));
+    output.push_str(&pre_judge_markdown(&report.provenance));
+    output.push('\n');
     for candidate in &report.candidates {
         let assessment = &candidate.assessment;
         let metrics = &assessment.metrics;
@@ -610,9 +612,11 @@ pub fn render_quality_markdown_v2(report: &QualityReportV2) -> String {
     output.push_str(&format!("- Expires (ms): `{}`\n", report.valid_until_ms));
     output.push_str(&format!("- Stale: `{}`\n", report.stale));
     output.push_str(&format!(
-        "- Subjective judge: `{}` (required: `{}`)\n\n",
+        "- Subjective judge: `{}` (required: `{}`)\n",
         report.subjective_judge_configured, report.subjective_judge_required
     ));
+    output.push_str(&pre_judge_markdown(&report.provenance));
+    output.push('\n');
     for candidate in &report.candidates {
         let evidence = &candidate.evidence;
         let assessment = &evidence.assessment;
@@ -645,6 +649,20 @@ pub fn render_quality_markdown_v2(report: &QualityReportV2) -> String {
         serde_json::to_string_pretty(&report.provenance).unwrap_or_default()
     ));
     output
+}
+
+/// One line for runs with a local pre-judge. Empty for other runs, so their output is unchanged.
+fn pre_judge_markdown(provenance: &QualityProvenance) -> String {
+    provenance
+        .pre_judge_identity
+        .as_ref()
+        .map(|identity| {
+            format!(
+                "- Local pre-judge: `true` (quality accepted: `{}`)\n",
+                identity.quality_accepted
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn effective_verdict(completion: PromotionVerdict, stale: bool) -> PromotionVerdict {

@@ -44,6 +44,21 @@ pub struct QualityProvenance {
     #[serde(default)]
     pub judge_endpoint_digest: Option<String>,
     pub judge_authorization_reference_digest: Option<String>,
+    /// Digest of the complete judge configuration, including the pre-judge block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_judge_config_digest: Option<String>,
+    /// Identity that the pre-judge reported before the run. Observed, not configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_judge_identity: Option<PreJudgeIdentity>,
+}
+
+/// The `tackd` backend identity bound into a quality run. Digests carry a `sha256:` prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreJudgeIdentity {
+    pub model_identity_sha256: String,
+    pub calibration_fit_sha256: Option<String>,
+    pub quality_accepted: bool,
 }
 
 impl QualityProvenance {
@@ -53,7 +68,29 @@ impl QualityProvenance {
         Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
     }
 
+    /// Compares only the configured provenance. The observed pre-judge identity cannot be
+    /// recomputed offline, so it is excluded.
+    pub fn configured_eq(&self, other: &Self) -> bool {
+        let strip = |value: &Self| Self {
+            pre_judge_identity: None,
+            ..value.clone()
+        };
+        strip(self) == strip(other)
+    }
+
     fn validate(&self) -> Result<(), QualityRunError> {
+        if self.pre_judge_config_digest.is_some() != self.pre_judge_identity.is_some() {
+            return Err(QualityRunError::InvalidManifest);
+        }
+        if let Some(identity) = &self.pre_judge_identity {
+            validate_digest(&identity.model_identity_sha256)?;
+            if let Some(fit) = &identity.calibration_fit_sha256 {
+                validate_digest(fit)?;
+            }
+        }
+        if let Some(digest) = &self.pre_judge_config_digest {
+            validate_digest(digest)?;
+        }
         let judge_digests = [
             self.judge_model_digest.as_ref(),
             self.judge_rubric_digest.as_ref(),
@@ -173,6 +210,122 @@ pub struct JudgeOutcomeEvidence {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
+    /// Absent on runs without a pre-judge. Present on every outcome of a pre-judge run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_tier: Option<JudgeTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_judge: Option<PreJudgeOutcomeEvidence>,
+}
+
+impl JudgeOutcomeEvidence {
+    fn valid(&self) -> bool {
+        let unit = |value: f64| value.is_finite() && (0.0..=1.0).contains(&value);
+        let shared = self.subjective
+            && unit(self.threshold)
+            && self.score.is_none_or(unit)
+            && self
+                .cost_usd
+                .is_none_or(|value| value.is_finite() && value >= 0.0)
+            && self.input_tokens.is_some() == self.output_tokens.is_some()
+            && (self.status == EvaluatorStatus::Error) == self.error_code.is_some();
+        let system2 = || {
+            let scored = match self.status {
+                EvaluatorStatus::Pass => self.score.is_some_and(|score| score >= self.threshold),
+                EvaluatorStatus::Fail => self.score.is_some_and(|score| score < self.threshold),
+                EvaluatorStatus::Error => self.score.is_none(),
+            };
+            scored && (self.status == EvaluatorStatus::Error || self.input_tokens.is_some())
+        };
+        shared
+            && match (self.judge_tier, &self.pre_judge) {
+                (None, None) => system2(),
+                (Some(JudgeTier::System2), Some(pre)) => {
+                    pre.valid() && pre.decision == PreJudgeDecision::Uncertain && system2()
+                }
+                (Some(JudgeTier::LocalPreJudge), Some(pre)) => {
+                    // A local decision has no score, no API tokens, and zero API spend.
+                    pre.valid()
+                        && self.score.is_none()
+                        && self.input_tokens.is_none()
+                        && self.cost_usd == Some(0.0)
+                        && match pre.decision {
+                            PreJudgeDecision::Selected => self.status != EvaluatorStatus::Error,
+                            PreJudgeDecision::Uncertain => {
+                                self.error_code == Some(JudgeErrorCode::Inconclusive)
+                            }
+                            PreJudgeDecision::Error => self.error_code == pre.error_code,
+                        }
+                }
+                _ => false,
+            }
+    }
+}
+
+/// Which judge produced the recorded judge outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JudgeTier {
+    /// The local pre-judge decided, or failed. No System 2 judge request was made.
+    LocalPreJudge,
+    /// The pre-judge was uncertain and the System 2 judge decided.
+    System2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PreJudgeDecision {
+    Selected,
+    Uncertain,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PreJudgeUncertainReason {
+    CallerAbstained,
+    TiedTopLabels,
+    BelowProbability,
+    BelowMargin,
+}
+
+/// Content-free pre-judge evidence: the decision class and its confidence numbers only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreJudgeOutcomeEvidence {
+    pub decision: PreJudgeDecision,
+    pub uncertain_reason: Option<PreJudgeUncertainReason>,
+    pub top_probability: Option<f64>,
+    pub margin: Option<f64>,
+    pub error_code: Option<JudgeErrorCode>,
+    pub latency_ms: Option<u64>,
+}
+
+impl PreJudgeOutcomeEvidence {
+    fn valid(&self) -> bool {
+        let unit = |value: Option<f64>| {
+            value.is_some_and(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+        };
+        match self.decision {
+            PreJudgeDecision::Selected => {
+                self.uncertain_reason.is_none()
+                    && unit(self.top_probability)
+                    && unit(self.margin)
+                    && self.error_code.is_none()
+            }
+            PreJudgeDecision::Uncertain => {
+                self.uncertain_reason.is_some()
+                    && unit(self.top_probability)
+                    && unit(self.margin)
+                    && self.error_code.is_none()
+            }
+            PreJudgeDecision::Error => {
+                self.uncertain_reason.is_none()
+                    && self.top_probability.is_none()
+                    && self.margin.is_none()
+                    && self.error_code.is_some()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +339,16 @@ pub enum JudgeErrorCode {
     InvalidResponse,
     MissingUsage,
     SchedulerError,
+    /// The judge endpoint answered 401 or 403.
+    AuthenticationFailed,
+    /// The judge endpoint answered with a redirect, which is never followed.
+    RedirectRejected,
+    /// The pre-judge reply named a model identity or pack other than the bound one.
+    IdentityMismatch,
+    /// The judge request exceeded the endpoint body limit and was not sent.
+    RequestTooLarge,
+    /// The pre-judge was uncertain and no System 2 judge is configured.
+    Inconclusive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,27 +458,7 @@ impl QualityOutcome {
             && (self.status == QualityAttemptStatus::CandidateError)
                 == self.candidate_error.is_some()
             && (!self.status.is_normalized_response() || self.latency_ms.is_some())
-            && self.judge.as_ref().is_none_or(|judge| {
-                judge.subjective
-                    && judge.threshold.is_finite()
-                    && (0.0..=1.0).contains(&judge.threshold)
-                    && match judge.status {
-                        EvaluatorStatus::Pass => judge.score.is_some_and(|score| {
-                            score.is_finite()
-                                && (0.0..=1.0).contains(&score)
-                                && score >= judge.threshold
-                        }),
-                        EvaluatorStatus::Fail => judge.score.is_some_and(|score| {
-                            score.is_finite()
-                                && (0.0..=1.0).contains(&score)
-                                && score < judge.threshold
-                        }),
-                        EvaluatorStatus::Error => judge.score.is_none(),
-                    }
-                    && (judge.status == EvaluatorStatus::Error) == judge.error_code.is_some()
-                    && (judge.input_tokens.is_some() == judge.output_tokens.is_some())
-                    && (judge.status == EvaluatorStatus::Error || judge.input_tokens.is_some())
-            })
+            && self.judge.as_ref().is_none_or(JudgeOutcomeEvidence::valid)
     }
 
     pub fn validate(&self) -> Result<(), QualityRunError> {
@@ -361,31 +504,8 @@ impl QualityOutcome {
                 return Err(QualityRunError::InvalidOutcome);
             }
         }
-        if let Some(judge) = &self.judge {
-            if !judge.subjective
-                || !judge.threshold.is_finite()
-                || !(0.0..=1.0).contains(&judge.threshold)
-                || judge
-                    .score
-                    .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
-                || match judge.status {
-                    EvaluatorStatus::Pass => {
-                        !judge.score.is_some_and(|score| score >= judge.threshold)
-                    }
-                    EvaluatorStatus::Fail => {
-                        !judge.score.is_some_and(|score| score < judge.threshold)
-                    }
-                    EvaluatorStatus::Error => judge.score.is_some(),
-                }
-                || judge
-                    .cost_usd
-                    .is_some_and(|value| !value.is_finite() || value < 0.0)
-                || judge.input_tokens.is_some() != judge.output_tokens.is_some()
-                || (judge.status != EvaluatorStatus::Error && judge.input_tokens.is_none())
-                || (judge.status == EvaluatorStatus::Error) != judge.error_code.is_some()
-            {
-                return Err(QualityRunError::InvalidOutcome);
-            }
+        if self.judge.as_ref().is_some_and(|judge| !judge.valid()) {
+            return Err(QualityRunError::InvalidOutcome);
         }
         Ok(())
     }
@@ -1170,6 +1290,8 @@ mod tests {
             judge_config_digest: None,
             judge_endpoint_digest: None,
             judge_authorization_reference_digest: None,
+            pre_judge_config_digest: None,
+            pre_judge_identity: None,
         }
     }
 
@@ -1599,6 +1721,8 @@ mod tests {
             input_tokens: Some(2),
             output_tokens: Some(1),
             cost_usd: Some(0.01),
+            judge_tier: None,
+            pre_judge: None,
         });
         assert!(matches!(
             judge.validate(),
@@ -1624,6 +1748,8 @@ mod tests {
                 input_tokens: Some(2),
                 output_tokens: Some(1),
                 cost_usd: Some(0.01),
+                judge_tier: None,
+                pre_judge: None,
             });
             assert_eq!(
                 judged.validate().is_ok(),
@@ -1631,6 +1757,217 @@ mod tests {
                 "judge {status:?}/{score:?}"
             );
         }
+    }
+
+    fn pre_judge_evidence(decision: PreJudgeDecision) -> PreJudgeOutcomeEvidence {
+        let decided = decision != PreJudgeDecision::Error;
+        PreJudgeOutcomeEvidence {
+            decision,
+            uncertain_reason: (decision == PreJudgeDecision::Uncertain)
+                .then_some(PreJudgeUncertainReason::BelowMargin),
+            top_probability: decided.then_some(0.95),
+            margin: decided.then_some(0.9),
+            error_code: (!decided).then_some(JudgeErrorCode::Transport),
+            latency_ms: Some(3),
+        }
+    }
+
+    fn local_judge(status: EvaluatorStatus, decision: PreJudgeDecision) -> JudgeOutcomeEvidence {
+        JudgeOutcomeEvidence {
+            required: true,
+            subjective: true,
+            status,
+            score: None,
+            threshold: 0.9,
+            error_code: match decision {
+                PreJudgeDecision::Selected => None,
+                PreJudgeDecision::Uncertain => Some(JudgeErrorCode::Inconclusive),
+                PreJudgeDecision::Error => Some(JudgeErrorCode::Transport),
+            },
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: Some(0.0),
+            judge_tier: Some(JudgeTier::LocalPreJudge),
+            pre_judge: Some(pre_judge_evidence(decision)),
+        }
+    }
+
+    #[test]
+    fn quality_pre_judge_tiers_are_semantically_strict() {
+        let check = |judge: JudgeOutcomeEvidence| {
+            let mut judged = outcome(1, QualityAttemptStatus::Completed);
+            judged.judge = Some(judge);
+            judged.validate().is_ok()
+        };
+        for (status, decision) in [
+            (EvaluatorStatus::Pass, PreJudgeDecision::Selected),
+            (EvaluatorStatus::Fail, PreJudgeDecision::Selected),
+            (EvaluatorStatus::Error, PreJudgeDecision::Uncertain),
+            (EvaluatorStatus::Error, PreJudgeDecision::Error),
+        ] {
+            assert!(
+                check(local_judge(status, decision)),
+                "{status:?}/{decision:?}"
+            );
+        }
+        let escalated = JudgeOutcomeEvidence {
+            required: true,
+            subjective: true,
+            status: EvaluatorStatus::Pass,
+            score: Some(0.9),
+            threshold: 0.8,
+            error_code: None,
+            input_tokens: Some(2),
+            output_tokens: Some(1),
+            cost_usd: Some(0.01),
+            judge_tier: Some(JudgeTier::System2),
+            pre_judge: Some(pre_judge_evidence(PreJudgeDecision::Uncertain)),
+        };
+        assert!(check(escalated.clone()));
+
+        let selected = || local_judge(EvaluatorStatus::Pass, PreJudgeDecision::Selected);
+        type Mutator = Box<dyn Fn(&mut JudgeOutcomeEvidence)>;
+        let invalid: Vec<Mutator> = vec![
+            // A local decision has no score, no API tokens, and exactly zero API spend.
+            Box::new(|judge| judge.score = Some(0.95)),
+            Box::new(|judge| {
+                judge.input_tokens = Some(1);
+                judge.output_tokens = Some(1);
+            }),
+            Box::new(|judge| judge.cost_usd = None),
+            Box::new(|judge| judge.cost_usd = Some(0.01)),
+            // The tier and the pre-judge evidence travel together.
+            Box::new(|judge| judge.judge_tier = None),
+            Box::new(|judge| judge.pre_judge = None),
+            Box::new(|judge| judge.judge_tier = Some(JudgeTier::System2)),
+            // A selected decision cannot be an error. An error cannot carry probabilities.
+            Box::new(|judge| {
+                judge.status = EvaluatorStatus::Error;
+                judge.error_code = Some(JudgeErrorCode::Transport);
+            }),
+            Box::new(|judge| judge.pre_judge.as_mut().unwrap().top_probability = None),
+            Box::new(|judge| judge.pre_judge.as_mut().unwrap().margin = Some(1.5)),
+            Box::new(|judge| {
+                judge.pre_judge.as_mut().unwrap().uncertain_reason =
+                    Some(PreJudgeUncertainReason::BelowMargin)
+            }),
+        ];
+        for mutate in &invalid {
+            let mut judge = selected();
+            mutate(&mut judge);
+            assert!(!check(judge));
+        }
+        let mut uncertain = local_judge(EvaluatorStatus::Error, PreJudgeDecision::Uncertain);
+        uncertain.error_code = Some(JudgeErrorCode::Timeout);
+        assert!(!check(uncertain));
+        let mut error = local_judge(EvaluatorStatus::Error, PreJudgeDecision::Error);
+        error.error_code = Some(JudgeErrorCode::Timeout);
+        assert!(!check(error));
+        let mut error = local_judge(EvaluatorStatus::Error, PreJudgeDecision::Error);
+        error.pre_judge.as_mut().unwrap().top_probability = Some(0.5);
+        assert!(!check(error));
+        // System 2 escalates only an uncertain pre-judge decision.
+        for decision in [PreJudgeDecision::Selected, PreJudgeDecision::Error] {
+            let mut judge = escalated.clone();
+            judge.pre_judge = Some(pre_judge_evidence(decision));
+            assert!(!check(judge));
+        }
+        let mut unscored = escalated;
+        unscored.score = None;
+        assert!(!check(unscored));
+    }
+
+    #[test]
+    fn quality_pre_judge_evidence_is_backward_compatible_and_content_free() {
+        // A legacy outcome decodes and re-encodes without the new keys.
+        let mut legacy = outcome(1, QualityAttemptStatus::Completed);
+        legacy.judge = Some(JudgeOutcomeEvidence {
+            required: true,
+            subjective: true,
+            status: EvaluatorStatus::Pass,
+            score: Some(0.9),
+            threshold: 0.8,
+            error_code: None,
+            input_tokens: Some(2),
+            output_tokens: Some(1),
+            cost_usd: Some(0.01),
+            judge_tier: None,
+            pre_judge: None,
+        });
+        let encoded = serde_json::to_string(&legacy).unwrap();
+        assert!(!encoded.contains("judge_tier") && !encoded.contains("pre_judge"));
+        assert_eq!(
+            serde_json::from_str::<QualityOutcome>(&encoded).unwrap(),
+            legacy
+        );
+        let mut local = outcome(1, QualityAttemptStatus::Completed);
+        local.judge = Some(local_judge(
+            EvaluatorStatus::Pass,
+            PreJudgeDecision::Selected,
+        ));
+        let encoded = serde_json::to_value(&local).unwrap();
+        assert_eq!(encoded["judge"]["judge_tier"], "local-pre-judge");
+        assert_eq!(
+            encoded["judge"]["pre_judge"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            [
+                "decision",
+                "error_code",
+                "latency_ms",
+                "margin",
+                "top_probability",
+                "uncertain_reason"
+            ]
+            .map(str::to_owned)
+            .into()
+        );
+        let mut unknown = encoded.clone();
+        unknown["judge"]["pre_judge"]["rationale"] = "prose".into();
+        assert!(serde_json::from_value::<QualityOutcome>(unknown).is_err());
+
+        // A provenance without a pre-judge keeps its exact encoding, and so its digest.
+        let base = provenance();
+        let encoded = serde_json::to_string(&base).unwrap();
+        assert!(!encoded.contains("pre_judge"));
+        assert_eq!(
+            serde_json::from_str::<QualityProvenance>(&encoded).unwrap(),
+            base
+        );
+        let mut bound = base.clone();
+        bound.pre_judge_config_digest = Some(digest('7'));
+        assert!(matches!(
+            bound.digest(),
+            Err(QualityRunError::InvalidManifest)
+        ));
+        bound.pre_judge_identity = Some(PreJudgeIdentity {
+            model_identity_sha256: digest('8'),
+            calibration_fit_sha256: Some(digest('9')),
+            quality_accepted: false,
+        });
+        assert!(bound.digest().is_ok());
+        assert_ne!(bound.digest().unwrap(), base.digest().unwrap());
+        let mut identity_only = base.clone();
+        identity_only.pre_judge_identity = bound.pre_judge_identity.clone();
+        assert!(identity_only.digest().is_err());
+        for mutate in [
+            |value: &mut PreJudgeIdentity| value.model_identity_sha256 = "a".repeat(64),
+            |value: &mut PreJudgeIdentity| value.calibration_fit_sha256 = Some("fit".into()),
+        ] {
+            let mut invalid = bound.clone();
+            mutate(invalid.pre_judge_identity.as_mut().unwrap());
+            assert!(invalid.digest().is_err());
+        }
+        // The offline comparison ignores only the observed identity.
+        let mut offline = bound.clone();
+        offline.pre_judge_identity = None;
+        assert!(offline.configured_eq(&bound));
+        assert_ne!(offline, bound);
+        offline.pre_judge_config_digest = Some(digest('6'));
+        assert!(!offline.configured_eq(&bound));
     }
 
     #[test]

@@ -13,7 +13,8 @@ use bowline_core::{
         LoadedQualityDataset, QualityProtocol, QualityRequest,
     },
     quality_run::{
-        CandidateErrorKind, CostEvaluatorEvidence, CostEvaluatorStatus, QualityAttemptStatus,
+        CandidateErrorKind, CostEvaluatorEvidence, CostEvaluatorStatus, JudgeErrorCode,
+        JudgeOutcomeEvidence, JudgeTier, PreJudgeIdentity, QualityAttemptStatus,
         QualityEvaluatorErrorCode, QualityEvaluatorEvidence, QualityOutcome, QualityReasonCode,
         QualityRunManifest,
     },
@@ -29,8 +30,9 @@ use url::Url;
 
 use crate::{
     judge::{
-        execute_judge, prepare_judge, scheduler_error as judge_scheduler_error,
-        timeout as judge_timeout, validate_judge_config, JudgeConfig, PreparedJudge,
+        execute_judge, prepare_judge, prepare_pre_judge, scheduler_error as judge_scheduler_error,
+        timeout as judge_timeout, validate_judge_config, JudgeConfig, PreJudgeResult,
+        PreparedJudge, PreparedPreJudge,
     },
     provenance_digest::{digest, CANDIDATE_CONFIG_DOMAIN},
     quality_writer::{ManagedQualityWriter, ManagedQualityWriterError},
@@ -99,7 +101,9 @@ pub struct PreparedCanary {
     pub config: CanaryConfig,
     candidates: Vec<PreparedCandidate>,
     pub candidate_config_digest: String,
+    /// The System 2 judge. It is absent when only the pre-judge is configured.
     pub(crate) judge: Option<PreparedJudge>,
+    pub(crate) pre_judge: Option<PreparedPreJudge>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +160,8 @@ pub enum CanaryError {
     Authorization(String),
     #[error("candidate execution failed")]
     Execution,
+    #[error("{0}")]
+    PreJudge(&'static str),
     #[error(transparent)]
     Writer(#[from] ManagedQualityWriterError),
 }
@@ -230,7 +236,7 @@ where
         });
     }
     let judge = match config.judge.clone() {
-        Some(judge) => Some(
+        Some(judge) if judge.has_system2() => Some(
             prepare_judge(
                 judge,
                 registry,
@@ -239,6 +245,11 @@ where
             )
             .map_err(|_| CanaryError::Invalid("judge configuration"))?,
         ),
+        _ => None,
+    };
+    let pre_judge = match &config.judge {
+        Some(judge) => prepare_pre_judge(judge, &mut resolve_env)
+            .map_err(|_| CanaryError::Invalid("pre_judge configuration"))?,
         None => None,
     };
     let mut candidate_config = config.clone();
@@ -251,6 +262,7 @@ where
         candidates,
         candidate_config_digest,
         judge,
+        pre_judge,
     })
 }
 
@@ -264,6 +276,28 @@ impl PreparedCanary {
             endpoint_digest: judge.endpoint_digest.clone(),
             authorization_reference_digest: judge.authorization_reference_digest.clone(),
         })
+    }
+
+    /// Digest of the complete judge configuration when a pre-judge is configured.
+    pub fn pre_judge_config_digest(&self) -> Option<String> {
+        self.pre_judge
+            .as_ref()
+            .map(|pre_judge| pre_judge.config_digest.clone())
+    }
+
+    /// Reads the pre-judge identity for the run manifest. A run with a pre-judge refuses to
+    /// start until this succeeds. Returns `Ok(None)` when no pre-judge is configured.
+    pub async fn bind_pre_judge_identity(
+        &mut self,
+    ) -> Result<Option<PreJudgeIdentity>, CanaryError> {
+        match &mut self.pre_judge {
+            Some(pre_judge) => pre_judge
+                .bind_identity()
+                .await
+                .map(Some)
+                .map_err(CanaryError::PreJudge),
+            None => Ok(None),
+        }
     }
 
     pub fn candidate_request_count(&self, case_count: usize) -> Result<u64, CanaryError> {
@@ -303,6 +337,13 @@ pub async fn run_canary(
     dataset: Arc<LoadedQualityDataset>,
     writer: ManagedQualityWriter,
 ) -> Result<(CanaryRunSummary, bool), CanaryError> {
+    if prepared
+        .pre_judge
+        .as_ref()
+        .is_some_and(|pre_judge| !pre_judge.identity_bound())
+    {
+        return Err(CanaryError::PreJudge("pre_judge identity is not bound"));
+    }
     let planned = planned_candidate_requests(&prepared, dataset.cases.len())?;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -351,10 +392,13 @@ pub async fn run_canary(
             ))
         })
         .collect();
+    let judge_stage = JudgeStage::new(prepared.judge.clone(), prepared.pre_judge.clone());
     let judge_concurrency = prepared
+        .config
         .judge
         .as_ref()
-        .map(|judge| Arc::new(Semaphore::new(judge.config.concurrency)));
+        .filter(|_| judge_stage.is_some())
+        .map(|judge| Arc::new(Semaphore::new(judge.concurrency)));
     let mut in_flight = futures_util::stream::FuturesUnordered::new();
     let stop_dispatch = Arc::new(AtomicBool::new(
         prepared.config.runner.max_observed_cost_usd == 0.0,
@@ -376,7 +420,7 @@ pub async fn run_canary(
             let max_observed_tokens = prepared.config.runner.max_observed_tokens;
             let max_observed_cost_usd = prepared.config.runner.max_observed_cost_usd;
             let stop_dispatch = Arc::clone(&stop_dispatch);
-            let judge = prepared.judge.clone();
+            let judge_stage = judge_stage.clone();
             let judge_concurrency = judge_concurrency.clone();
             in_flight.push(async move {
                 let candidate_permit = per_candidate.acquire_owned().await.expect("semaphore open");
@@ -489,8 +533,8 @@ pub async fn run_canary(
                     stop_dispatch.store(true, AtomicOrdering::Release);
                 }
                 if !wall_cancelled {
-                    if let (Some(judge), Some(observed), Some(judge_concurrency)) =
-                        (judge, execution.observed.as_ref(), judge_concurrency)
+                    if let (Some(stage), Some(observed), Some(judge_concurrency)) =
+                        (judge_stage, execution.observed.as_ref(), judge_concurrency)
                     {
                         drop(candidate_permit);
                         drop(global_permit);
@@ -505,56 +549,37 @@ pub async fn run_canary(
                             (judge, global)
                         })
                         .await;
-                        let judge_execution = match permits {
+                        let judge_evidence = match permits {
                             Err(_) => {
                                 wall_cancelled = true;
                                 stop_dispatch.store(true, AtomicOrdering::Release);
-                                if writer.unused_judge_credit().is_err() {
+                                if stage.has_system2() && writer.unused_judge_credit().is_err() {
                                     stop_dispatch.store(true, AtomicOrdering::Release);
                                 }
-                                judge_scheduler_error(&judge)
+                                stage.scheduler_error()
                             }
                             Ok((_judge_permit, _global_permit)) => {
-                                if writer.judge_dispatched().is_err() {
-                                    if writer.unused_judge_credit().is_err() {
-                                        stop_dispatch.store(true, AtomicOrdering::Release);
-                                    }
-                                    judge_scheduler_error(&judge)
-                                } else {
-                                    let remaining = wall.saturating_sub(started.elapsed());
-                                    let timeout = remaining.min(Duration::from_millis(
-                                        judge.config.request_timeout_ms,
-                                    ));
-                                    let result = match tokio::time::timeout(
-                                        timeout,
-                                        execute_judge(
-                                            &client,
-                                            &judge,
-                                            &dataset.cases[case_index],
-                                            observed,
-                                        ),
+                                let (evidence, stage_cancelled) = stage
+                                    .execute(
+                                        &client,
+                                        &writer,
+                                        &stop_dispatch,
+                                        &dataset.cases[case_index],
+                                        observed,
+                                        started,
+                                        wall,
                                     )
-                                    .await
-                                    {
-                                        Ok(execution) => execution,
-                                        Err(_) => judge_timeout(&judge),
-                                    };
-                                    if started.elapsed() >= wall
-                                        && result.evidence.error_code
-                                            == Some(
-                                                bowline_core::quality_run::JudgeErrorCode::Timeout,
-                                            )
-                                    {
-                                        wall_cancelled = true;
-                                        stop_dispatch.store(true, AtomicOrdering::Release);
-                                    }
-                                    result
+                                    .await;
+                                if stage_cancelled {
+                                    wall_cancelled = true;
+                                    stop_dispatch.store(true, AtomicOrdering::Release);
                                 }
+                                evidence
                             }
                         };
-                        let required_error = judge_execution.evidence.required
-                            && judge_execution.evidence.status == EvaluatorStatus::Error;
-                        execution.outcome.judge = Some(judge_execution.evidence);
+                        let required_error = judge_evidence.required
+                            && judge_evidence.status == EvaluatorStatus::Error;
+                        execution.outcome.judge = Some(judge_evidence);
                         if required_error {
                             execution.outcome.status = QualityAttemptStatus::JudgeError;
                             execution.outcome.reason = Some(QualityReasonCode::JudgeError);
@@ -663,6 +688,167 @@ pub async fn run_canary(
 struct CandidateExecution {
     outcome: QualityOutcome,
     observed: Option<bowline_core::quality::ObservedCandidateResponse>,
+}
+
+/// The judge stage of one case. The tiered stage asks the local pre-judge first and reaches
+/// the System 2 judge only for an `Uncertain` decision.
+#[derive(Clone)]
+enum JudgeStage {
+    System2(Box<PreparedJudge>),
+    Tiered {
+        pre_judge: Box<PreparedPreJudge>,
+        system2: Option<Box<PreparedJudge>>,
+    },
+}
+
+impl JudgeStage {
+    fn new(system2: Option<PreparedJudge>, pre_judge: Option<PreparedPreJudge>) -> Option<Self> {
+        match (pre_judge, system2) {
+            (Some(pre_judge), system2) => Some(Self::Tiered {
+                pre_judge: Box::new(pre_judge),
+                system2: system2.map(Box::new),
+            }),
+            (None, Some(system2)) => Some(Self::System2(Box::new(system2))),
+            (None, None) => None,
+        }
+    }
+
+    fn has_system2(&self) -> bool {
+        matches!(
+            self,
+            Self::System2(_)
+                | Self::Tiered {
+                    system2: Some(_),
+                    ..
+                }
+        )
+    }
+
+    fn scheduler_error(&self) -> JudgeOutcomeEvidence {
+        match self {
+            Self::System2(judge) => judge_scheduler_error(judge).evidence,
+            Self::Tiered { pre_judge, .. } => {
+                pre_judge.error_evidence(JudgeErrorCode::SchedulerError)
+            }
+        }
+    }
+
+    /// Runs the stage under the held judge and global permits. Returns the evidence and
+    /// whether the wall-clock budget ended the stage. Every path that does not dispatch the
+    /// System 2 judge releases its reserved credit.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute(
+        &self,
+        client: &Client,
+        writer: &ManagedQualityWriter,
+        stop_dispatch: &AtomicBool,
+        case: &bowline_core::quality::QualityCase,
+        observed: &bowline_core::quality::ObservedCandidateResponse,
+        started: Instant,
+        wall: Duration,
+    ) -> (JudgeOutcomeEvidence, bool) {
+        let (pre_judge, system2) = match self {
+            Self::System2(judge) => {
+                return dispatch_system2(
+                    client,
+                    judge,
+                    writer,
+                    stop_dispatch,
+                    case,
+                    observed,
+                    started,
+                    wall,
+                )
+                .await
+            }
+            Self::Tiered { pre_judge, system2 } => (pre_judge.as_ref(), system2.as_deref()),
+        };
+        let remaining = wall.saturating_sub(started.elapsed());
+        let timeout = remaining.min(Duration::from_millis(pre_judge.config.request_timeout_ms));
+        let result = tokio::time::timeout(timeout, pre_judge.execute(case, observed)).await;
+        let release_credit = || {
+            if system2.is_some() && writer.unused_judge_credit().is_err() {
+                stop_dispatch.store(true, AtomicOrdering::Release);
+            }
+        };
+        match result {
+            Ok(PreJudgeResult::Uncertain(uncertain)) => match system2 {
+                Some(judge) => {
+                    let (mut evidence, cancelled) = dispatch_system2(
+                        client,
+                        judge,
+                        writer,
+                        stop_dispatch,
+                        case,
+                        observed,
+                        started,
+                        wall,
+                    )
+                    .await;
+                    evidence.judge_tier = Some(JudgeTier::System2);
+                    evidence.pre_judge = Some(uncertain);
+                    (evidence, cancelled)
+                }
+                None => (
+                    pre_judge.local_evidence(
+                        EvaluatorStatus::Error,
+                        Some(JudgeErrorCode::Inconclusive),
+                        uncertain,
+                    ),
+                    false,
+                ),
+            },
+            Ok(PreJudgeResult::Selected(status, selected)) => {
+                release_credit();
+                (pre_judge.local_evidence(status, None, selected), false)
+            }
+            Ok(PreJudgeResult::Error(error)) => {
+                release_credit();
+                let code = error.error_code;
+                let cancelled = code == Some(JudgeErrorCode::Timeout) && started.elapsed() >= wall;
+                (
+                    pre_judge.local_evidence(EvaluatorStatus::Error, code, error),
+                    cancelled,
+                )
+            }
+            Err(_) => {
+                release_credit();
+                (
+                    pre_judge.error_evidence(JudgeErrorCode::Timeout),
+                    started.elapsed() >= wall,
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_system2(
+    client: &Client,
+    judge: &PreparedJudge,
+    writer: &ManagedQualityWriter,
+    stop_dispatch: &AtomicBool,
+    case: &bowline_core::quality::QualityCase,
+    observed: &bowline_core::quality::ObservedCandidateResponse,
+    started: Instant,
+    wall: Duration,
+) -> (JudgeOutcomeEvidence, bool) {
+    if writer.judge_dispatched().is_err() {
+        if writer.unused_judge_credit().is_err() {
+            stop_dispatch.store(true, AtomicOrdering::Release);
+        }
+        return (judge_scheduler_error(judge).evidence, false);
+    }
+    let remaining = wall.saturating_sub(started.elapsed());
+    let timeout = remaining.min(Duration::from_millis(judge.request_timeout_ms));
+    let result =
+        match tokio::time::timeout(timeout, execute_judge(client, judge, case, observed)).await {
+            Ok(execution) => execution,
+            Err(_) => judge_timeout(judge),
+        };
+    let cancelled =
+        started.elapsed() >= wall && result.evidence.error_code == Some(JudgeErrorCode::Timeout);
+    (result.evidence, cancelled)
 }
 
 async fn execute_one(
@@ -1468,6 +1654,8 @@ mod tests {
             judge_config_digest: None,
             judge_endpoint_digest: None,
             judge_authorization_reference_digest: None,
+            pre_judge_config_digest: None,
+            pre_judge_identity: None,
         }
     }
 
@@ -1490,6 +1678,72 @@ mod tests {
             queue_capacity: queue,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn canary_yaml_pre_judge_block_is_optional_and_strict() {
+        let base = build_prepared("http://127.0.0.1:1/v1/", true, 2, 1);
+        let yaml = serde_yaml::to_string(&base.config).unwrap();
+        assert!(yaml.contains("judge: null\n"));
+        let with = |judge: &str| yaml.replace("judge: null\n", judge);
+        let system2 = "judge:\n  supply_id: public/candidate\n  base_url: http://127.0.0.1:1/v1/\n  authorization_env: JUDGE_AUTH\n  rubric_file: rubric.md\n  required: true\n  send_customer_content: true\n  score_threshold: 0.8\n  concurrency: 1\n  request_timeout_ms: 100\n  max_response_bytes: 1024\n";
+        let shared = "judge:\n  required: true\n  send_customer_content: true\n  concurrency: 1\n";
+        let pre_judge = |base_url: &str, timeout: u64| {
+            format!("  pre_judge:\n    kind: tack-local-http\n    base_url: {base_url}\n    authorization_env: TACK_SERVER_TOKEN\n    pack_id: canary-rubric-v1\n    question_id: verdict\n    pass_label: pass\n    fail_label: fail\n    minimum_top_probability: 0.9\n    minimum_margin: 0.25\n    request_timeout_ms: {timeout}\n    max_response_bytes: 4096\n")
+        };
+        let local = pre_judge("http://127.0.0.1:9000", 100);
+
+        // A canary file without `pre_judge` parses exactly as before.
+        let legacy = parse_canary_config(with(system2).as_bytes()).unwrap();
+        let legacy_judge = legacy.judge.as_ref().unwrap();
+        assert!(legacy_judge.pre_judge.is_none() && legacy_judge.has_system2());
+        assert!(!serde_json::to_string(legacy_judge)
+            .unwrap()
+            .contains("pre_judge"));
+        let tiered = parse_canary_config(with(&format!("{system2}{local}")).as_bytes()).unwrap();
+        assert!(tiered.judge.as_ref().unwrap().pre_judge.is_some());
+
+        // A pre-judge alone needs no rubric and reserves no System 2 credit.
+        let alone = parse_canary_config(with(&format!("{shared}{local}")).as_bytes()).unwrap();
+        let token = "a".repeat(64);
+        let prepared = prepare_canary(alone, &registry(true), |name| {
+            Some(if name == "TACK_SERVER_TOKEN" {
+                token.clone()
+            } else {
+                "Bearer x".into()
+            })
+        })
+        .unwrap();
+        assert!(prepared.judge.is_none() && prepared.pre_judge.is_some());
+        assert!(prepared.judge_provenance().is_none());
+        assert!(prepared.pre_judge_config_digest().is_some());
+        assert_eq!(prepared.judge_request_count(3).unwrap(), 0);
+        assert_eq!(planned_candidate_requests(&prepared, 3).unwrap(), 3);
+        // The candidate digest never covers the judge stage.
+        assert_eq!(
+            prepared.candidate_config_digest,
+            base.candidate_config_digest
+        );
+
+        for invalid in [
+            // Remote plain HTTP, and remote HTTPS without acknowledgement.
+            format!("{shared}{}", pre_judge("http://192.0.2.1:9000", 100)),
+            format!("{shared}{}", pre_judge("https://tack.example", 100)),
+            // Only IP-literal loopback is local, and `base_url` is the HTTP root.
+            format!("{shared}{}", pre_judge("http://localhost:9000", 100)),
+            format!("{shared}{}", pre_judge("http://127.0.0.1:9000/prefix", 100)),
+            // The pre-judge timeout must fit the run's wall-clock budget.
+            format!("{shared}{}", pre_judge("http://127.0.0.1:9000", 2_001)),
+            // A partial System 2 judge is rejected, with or without a pre-judge.
+            format!("{shared}  supply_id: public/candidate\n{local}"),
+            shared.to_owned(),
+            format!("{system2}  pre_judge: {{}}\n"),
+        ] {
+            assert!(
+                parse_canary_config(with(&invalid).as_bytes()).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

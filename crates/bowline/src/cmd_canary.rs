@@ -120,7 +120,13 @@ pub fn run(args: Args) -> anyhow::Result<ExitCode> {
 }
 
 fn run_command(args: RunArgs) -> anyhow::Result<ExitCode> {
-    let preflight = preflight(&args.input, true)?;
+    let mut preflight = preflight(&args.input, true)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to create canary runtime")?;
+    preflight.provenance.pre_judge_identity =
+        runtime.block_on(preflight.prepared.bind_pre_judge_identity())?;
     let candidate_credits = preflight
         .prepared
         .candidate_request_count(preflight.dataset.cases.len())?;
@@ -139,10 +145,6 @@ fn run_command(args: RunArgs) -> anyhow::Result<ExitCode> {
         },
         queue_capacity: preflight.prepared.config.runner.writer_queue_capacity,
     })?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("failed to create canary runtime")?;
     let prepared = preflight.prepared.clone();
     let dataset = Arc::clone(&preflight.dataset);
     let (summary, incomplete) =
@@ -272,7 +274,7 @@ fn report_command(args: ReportArgs) -> anyhow::Result<ExitCode> {
                 },
                 false,
             )?;
-            if verification.provenance != manifest.provenance {
+            if !verification.provenance.configured_eq(&manifest.provenance) {
                 anyhow::bail!("quality verification digest mismatch");
             }
             if let QualityReportDocument::V2(report) = &stored {
@@ -387,12 +389,13 @@ fn preflight(args: &InputArgs, require_secrets: bool) -> anyhow::Result<Prefligh
     let rubric = canary_config
         .judge
         .as_ref()
-        .map(|judge| {
+        .and_then(|judge| judge.rubric_file.as_ref())
+        .map(|rubric_file| {
             let path = args
                 .canary
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
-                .join(&judge.rubric_file);
+                .join(rubric_file);
             read_regular(&path, MAX_RUBRIC_BYTES, "judge rubric")
         })
         .transpose()?;
@@ -401,7 +404,8 @@ fn preflight(args: &InputArgs, require_secrets: bool) -> anyhow::Result<Prefligh
             if require_secrets {
                 env::var(name).ok()
             } else {
-                Some("Bearer verification-placeholder".into())
+                // Satisfies every reference grammar, including the 64-hex `tackd` token.
+                Some("0".repeat(64))
             }
         })
         .context("invalid canary candidates")?;
@@ -424,6 +428,9 @@ fn preflight(args: &InputArgs, require_secrets: bool) -> anyhow::Result<Prefligh
         judge_authorization_reference_digest: judge
             .as_ref()
             .map(|value| value.authorization_reference_digest.clone()),
+        pre_judge_config_digest: prepared.pre_judge_config_digest(),
+        // Observed from the pre-judge just before the run. Never recomputed offline.
+        pre_judge_identity: None,
     };
     Ok(Preflight {
         config,

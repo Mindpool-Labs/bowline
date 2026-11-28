@@ -253,6 +253,8 @@ fn quality_manifest(active: &ActiveRuntimeProvenance) -> QualityRunManifest {
             judge_config_digest: None,
             judge_endpoint_digest: None,
             judge_authorization_reference_digest: None,
+            pre_judge_config_digest: None,
+            pre_judge_identity: None,
         },
         planned_request_upper_bound: 1,
         reserved_candidate_credits: 1,
