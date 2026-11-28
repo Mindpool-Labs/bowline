@@ -1,6 +1,6 @@
 # Bowline Spec 02: Non-Wedging Routing Working State & Retention
 
-> **Status:** Draft Specification (v0.2)
+> **Status:** Implemented Specification (v0.2)
 > **Scope:** `crates/bowline-gateway/src/routing_state.rs`, `crates/bowline-core/src/config.rs`, `crates/bowline-gateway/src/health.rs`
 > **Problem Statement:** In v0.1, `RoutingStateStore` uses one non-reclaiming segmented prefix for both live step lookup and durable task history. Once `max_active_tasks` (default 1,024; max 16,384) or `max_segments` is reached, the store permanently refuses new history and sets readiness false (`capacity_exhausted`) until an operator stops the gateway and deletes disk state.
 

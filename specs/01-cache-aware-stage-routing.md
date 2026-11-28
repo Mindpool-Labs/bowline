@@ -1,6 +1,6 @@
 # Bowline Spec 01: Cache-Aware Stage Routing & Switch Hysteresis
 
-> **Status:** Draft Specification (v0.2)
+> **Status:** Implemented Specification (v0.2)
 > **Scope:** `crates/bowline-core/src/routing.rs`, `crates/bowline-core/src/enforcement.rs`, `crates/bowline-core/src/ledger.rs`, `crates/bowline-gateway/src/routing_state.rs`, `crates/bowline-gateway/src/proxy.rs`
 > **Problem Statement:** `bowline report --reprocessing` models the prompt-cache miss penalty when a routed task switches between `capable` and `efficient` targets, but live deterministic selection in `select_stage` is currently blind to context size, current sticky target, and switch frequency. On large-context tasks, repeated `capable ↔ efficient` oscillation can produce a negative net modeled delta.
 

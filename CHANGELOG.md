@@ -13,12 +13,33 @@ and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   enforced cost, counterfactual cost, and delta with the input file's digest. Without the flag,
   report output does not change. See `docs/methodology.md` and
   `examples/enforcement/reprocessing.yaml`.
+- Cache-aware deterministic stage routing (`StageCacheGuard` with `max_switches_per_task`,
+  `min_dwell_steps`, and `max_switch_context_tokens`), trusted `x-bowline-context-tokens`
+  header validation, and `cache_guard_blocked_decisions` counts in reprocessing reports
+  (`specs/01-cache-aware-stage-routing.md`).
+- Non-wedging bounded routing working-state retention (`RoutingRetentionConfig`:
+  `refuse-at-capacity` default and optional `compact-lru-ttl` with `PrunedRoutingHistory` and
+  crash-safe two-phase snapshot + WAL compaction; `specs/02-routing-working-state-retention.md`).
+- Vendor-neutral `advisory_observe` adapter supporting `tack-v1` and `switchyard-v1` protocols
+  with shared `recent_window_steps` summaries, replay skip, and `/health/status` telemetry
+  without affecting readiness or dispatch (`specs/03-advisory-observe-and-canary-bridge.md`).
+- Optional calibrated local Tack pre-judge (`pre_judge`) for offline `bowline canary` runs,
+  skipping System 2 judge escalation on calibrated `Selected` decisions while escalating
+  `Uncertain` decisions, with fail-closed `PreJudgeNotQualityAccepted` and
+  `PreJudgeWithoutSystem2` promotion blockers, strict IP-literal loopback validation, and
+  cross-reply `pack_sha256` binding (`specs/03-advisory-observe-and-canary-bridge.md`).
+- Standalone lease-gated `POST /v1/placement/decision` advisory API with required durable
+  `ManagedWriter` digest binding, `ObservationSource::PlacementApi` accounting excluded from
+  inline inference coverage and economics traffic ingestion, `policy_feasible` stage reporting,
+  constant-time auth before body read, bounded concurrency, and Envoy/LiteLLM reference fixtures
+  (`specs/04-standalone-placement-api.md`).
 
 ### Security
 
-- Upgrade `rustls` from 0.23.42 to 0.23.45 and `rustls-webpki` from 0.103.13 to 0.103.15 for
-  [RUSTSEC-2026-0285](https://rustsec.org/advisories/RUSTSEC-2026-0285). `cargo audit` and
-  `cargo deny check` pass.
+- Upgrade `rustls` (0.23.46), `rustls-webpki` (0.103.17), `tokio` (1.54.1), `url` (2.5.9),
+  `webpki-roots` (1.0.12), `quinn-proto` (0.11.19), `quinn-udp` (0.5.16), `rustix` (1.1.6),
+  and `chacha20` (0.10.2) to resolve RustSec advisories (`cargo audit` and `cargo deny check`
+  pass).
 
 ## [0.1.0] - 2026-08-25
 
