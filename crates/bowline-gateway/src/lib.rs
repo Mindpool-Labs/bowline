@@ -2,6 +2,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod accounting;
 pub mod actuator;
+pub mod advisory_observe;
 pub mod billing;
 pub mod canary;
 pub mod contract;
