@@ -785,7 +785,7 @@ fn controlled_enforcement_markdown(report: &ControlledEnforcementReport) -> Stri
 
 fn reprocessing_markdown(section: &ReprocessingSection) -> String {
     format!(
-        "## Modeled context reprocessing\n\nThis section is modeled, not observed. It prices each routed step at the model that served it, with the operator's cache ratios, and counts every model switch as a full cache miss on the new model. Steps that never reached a model are excluded and counted.\n\nManifest digest: `{}`  \nStatus: `{}`  \nTasks: `{}`  \nRouted steps: `{}`  \nCold steps: `{}`  \nSwitch steps: `{}`  \nSteady steps: `{}`  \nSwitches to efficient: `{}`  \nSwitches to capable: `{}`  \nExcluded undispatched steps: `{}`  \nModeled reprocessing cost: `${}`  \nCache-adjusted enforced cost: `${}`  \nCache-adjusted counterfactual cost: `${}`  \nCache-adjusted modeled delta: `${}`\n\n",
+        "## Modeled context reprocessing\n\nThis section is modeled, not observed. It prices each routed step at the model that served it, with the operator's cache ratios, and counts every model switch as a full cache miss on the new model. Steps that never reached a model are excluded and counted.\n\nManifest digest: `{}`  \nStatus: `{}`  \nTasks: `{}`  \nRouted steps: `{}`  \nCold steps: `{}`  \nSwitch steps: `{}`  \nSteady steps: `{}`  \nSwitches to efficient: `{}`  \nSwitches to capable: `{}`  \nExcluded undispatched steps: `{}`  \nCache-guard blocked decisions (dispatched steps the guard kept on capable): `{}` (budget `{}`, dwell `{}`, context `{}`)  \nModeled reprocessing cost: `${}`  \nCache-adjusted enforced cost: `${}`  \nCache-adjusted counterfactual cost: `${}`  \nCache-adjusted modeled delta: `${}`\n\n",
         section.manifest_digest,
         enum_name(&section.status),
         section.tasks,
@@ -796,6 +796,10 @@ fn reprocessing_markdown(section: &ReprocessingSection) -> String {
         section.switches_to_efficient,
         section.switches_to_capable,
         section.excluded_undispatched_steps,
+        section.cache_guard_blocked_decisions,
+        section.cache_guard_blocked_by_budget,
+        section.cache_guard_blocked_by_dwell,
+        section.cache_guard_blocked_by_context,
         fixed_usd(section.reprocessing_cost_micros),
         fixed_usd(section.cache_adjusted_enforced_cost_micros),
         fixed_usd(section.cache_adjusted_counterfactual_cost_micros),

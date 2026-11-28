@@ -109,6 +109,24 @@ enum RoutingSetup {
     Capable,
     Efficient,
     UnavailableMissingMetadata,
+    /// A write step under a profile whose cache guard caps the switch context at 1000 tokens.
+    /// `context` is the raw `x-bowline-context-tokens` value, if any.
+    CacheGuarded {
+        context: Option<&'static str>,
+        expected: bowline_core::routing::RoutingReason,
+        prior: GuardPrior,
+    },
+}
+
+/// The committed step before the routed request. With a prior step the request is step 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardPrior {
+    None,
+    /// Step 1 committed `efficient` from this source, and no request for it reached the
+    /// candidate: the decision API, or an inference step that was advisory or bypassed.
+    Undispatched(bowline_core::ledger::RoutingDecisionSourceV3),
+    /// Step 1 committed `efficient` and its request reached the candidate.
+    Dispatched,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -412,6 +430,154 @@ async fn routed_proxy_branches_keep_native_dispatch_and_bind_schema_v3_evidence(
         expected_completion: CompletionStateV2::Local,
         routing: RoutingSetup::Efficient,
         ..base_case("routed-efficient-grant-loss-fail-closed")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn routed_cache_guard_context_cap_retains_capable_and_never_forwards_the_header() {
+    use bowline_core::routing::RoutingReason;
+    // Within the cap the switch proceeds and the candidate serves the step. The candidate
+    // fixture answers 418 if any Bowline header reaches it.
+    run_case(MatrixCase {
+        name: "routed-guard-context-within-cap",
+        routing: RoutingSetup::CacheGuarded {
+            context: Some("1000"),
+            expected: RoutingReason::RecentProgress,
+            prior: GuardPrior::None,
+        },
+        ..base_case("routed-guard-context-within-cap")
+    })
+    .await;
+    // Above the cap, missing, or not one canonical unsigned decimal: the enforce plan is forced
+    // back to the capable upstream. The original fixture records any leaked Bowline header.
+    for (name, context) in [
+        ("routed-guard-context-oversized", Some("1001")),
+        ("routed-guard-context-missing", None),
+        ("routed-guard-context-malformed", Some("1e3")),
+        ("routed-guard-context-signed", Some("+10")),
+        (
+            "routed-guard-context-overflow",
+            Some("18446744073709551616"),
+        ),
+    ] {
+        run_case(MatrixCase {
+            name,
+            expected_original: 1,
+            expected_candidate: 0,
+            expected_target: PlanTarget::Original,
+            expected_evidence: EvidenceState::Unverified,
+            expected_reason: Some(SelectionReason::RoutingCapable),
+            routing: RoutingSetup::CacheGuarded {
+                context,
+                expected: RoutingReason::SwitchContextTooLarge,
+                prior: GuardPrior::None,
+            },
+            ..base_case(name)
+        })
+        .await;
+    }
+    // Recommend mode keeps its native original dispatch and records the guard reason.
+    run_case(MatrixCase {
+        name: "routed-guard-recommend-oversized",
+        mode: RouteMode::Recommend,
+        expected_original: 1,
+        expected_candidate: 0,
+        expected_target: PlanTarget::Original,
+        expected_evidence: EvidenceState::Presented,
+        routing: RoutingSetup::CacheGuarded {
+            context: Some("5000"),
+            expected: RoutingReason::SwitchContextTooLarge,
+            prior: GuardPrior::None,
+        },
+        ..base_case("routed-guard-recommend-oversized")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_undispatched_efficient_step_cannot_bypass_the_context_cap_through_the_proxy() {
+    use bowline_core::ledger::RoutingDecisionSourceV3;
+    use bowline_core::routing::RoutingReason;
+    let within = |context: Option<&'static str>, prior| RoutingSetup::CacheGuarded {
+        context,
+        expected: RoutingReason::RecentProgress,
+        prior,
+    };
+    // An efficient decision that never reaches the candidate leaves no dispatch mark: recommend
+    // mode, and an enforce route that loses its grant and bypasses to the original.
+    run_case(MatrixCase {
+        name: "routed-guard-recommend-efficient-unmarked",
+        mode: RouteMode::Recommend,
+        expected_original: 1,
+        expected_candidate: 0,
+        expected_target: PlanTarget::Original,
+        expected_evidence: EvidenceState::Presented,
+        routing: within(Some("1000"), GuardPrior::None),
+        ..base_case("routed-guard-recommend-efficient-unmarked")
+    })
+    .await;
+    run_case(MatrixCase {
+        name: "routed-guard-bypass-efficient-unmarked",
+        evidence: EvidenceSetup::Missing,
+        expected_original: 1,
+        expected_candidate: 0,
+        expected_target: PlanTarget::Original,
+        expected_evidence: EvidenceState::Unverified,
+        routing: within(Some("1000"), GuardPrior::None),
+        ..base_case("routed-guard-bypass-efficient-unmarked")
+    })
+    .await;
+    // Step 1 committed efficient from the decision API or an advisory or bypassed inference
+    // step. Step 2 is the first real switch, so a missing or oversized context retains capable.
+    for (name, source, context) in [
+        (
+            "routed-guard-api-efficient-then-missing",
+            RoutingDecisionSourceV3::LocalDecisionApi,
+            None,
+        ),
+        (
+            "routed-guard-api-efficient-then-oversized",
+            RoutingDecisionSourceV3::LocalDecisionApi,
+            Some("1001"),
+        ),
+        (
+            "routed-guard-undispatched-efficient-then-missing",
+            RoutingDecisionSourceV3::TrustedImmediatePeer,
+            None,
+        ),
+    ] {
+        run_case(MatrixCase {
+            name,
+            expected_original: 1,
+            expected_candidate: 0,
+            expected_target: PlanTarget::Original,
+            expected_evidence: EvidenceState::Unverified,
+            expected_reason: Some(SelectionReason::RoutingCapable),
+            routing: RoutingSetup::CacheGuarded {
+                context,
+                expected: RoutingReason::SwitchContextTooLarge,
+                prior: GuardPrior::Undispatched(source),
+            },
+            ..base_case(name)
+        })
+        .await;
+    }
+    // Within the cap the undispatched task switches, and the candidate dispatch marks step 2.
+    run_case(MatrixCase {
+        name: "routed-guard-undispatched-efficient-then-within-cap",
+        routing: within(
+            Some("1000"),
+            GuardPrior::Undispatched(RoutingDecisionSourceV3::LocalDecisionApi),
+        ),
+        ..base_case("routed-guard-undispatched-efficient-then-within-cap")
+    })
+    .await;
+    // A confirmed candidate dispatch of step 1 lets step 2 stay without a context size.
+    run_case(MatrixCase {
+        name: "routed-guard-dispatched-efficient-then-missing",
+        routing: within(None, GuardPrior::Dispatched),
+        ..base_case("routed-guard-dispatched-efficient-then-missing")
     })
     .await;
 }
@@ -1669,7 +1835,8 @@ async fn run_case_with_switchyard(
                 RoutingSetup::None => None,
                 RoutingSetup::Capable
                 | RoutingSetup::Efficient
-                | RoutingSetup::UnavailableMissingMetadata => Some(Arc::new(
+                | RoutingSetup::UnavailableMissingMetadata
+                | RoutingSetup::CacheGuarded { .. } => Some(Arc::new(
                     crate::routing_state::RoutingStateStore::open(
                         root.path(),
                         crate::routing_state::RoutingStateLimits {
@@ -1726,6 +1893,40 @@ async fn run_case_with_switchyard(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let permit_acquisitions_before = runtime.actuators.candidate_acquisition_count();
+    let guard_prior = match case.routing {
+        RoutingSetup::CacheGuarded { prior, .. } => Some(prior),
+        _ => None,
+    };
+    if let Some(prior) = guard_prior.filter(|prior| *prior != GuardPrior::None) {
+        let store = runtime.routing_snapshot().0.unwrap();
+        let source = match prior {
+            GuardPrior::Undispatched(source) => source,
+            _ => bowline_core::ledger::RoutingDecisionSourceV3::TrustedImmediatePeer,
+        };
+        let first = store
+            .decide_with_context(
+                "routed-task",
+                1,
+                &runtime.validated.route_digest("route").unwrap(),
+                runtime
+                    .validated
+                    .routing_profile_for_route("route")
+                    .unwrap(),
+                vec![bowline_core::routing::RoutingSignal::Write],
+                source,
+                Some(10),
+            )
+            .unwrap();
+        assert_eq!(
+            first.target,
+            bowline_core::routing::RoutingTarget::Efficient,
+            "{} prior step",
+            case.name
+        );
+        if prior == GuardPrior::Dispatched {
+            store.record_candidate_dispatch(&first.task_ref, 1);
+        }
+    }
 
     let policy = PolicyBundle::from_yaml(&format!(
         r#"
@@ -1849,6 +2050,15 @@ rules:
             headers.insert("x-bowline-step-id", "1".parse().unwrap());
             headers.insert("x-bowline-agent-signals", r#"["write"]"#.parse().unwrap());
         }
+        RoutingSetup::CacheGuarded { context, prior, .. } => {
+            headers.insert("x-bowline-task-id", "routed-task".parse().unwrap());
+            let step = if prior == GuardPrior::None { "1" } else { "2" };
+            headers.insert("x-bowline-step-id", step.parse().unwrap());
+            headers.insert("x-bowline-agent-signals", r#"["write"]"#.parse().unwrap());
+            if let Some(context) = context {
+                headers.insert("x-bowline-context-tokens", context.parse().unwrap());
+            }
+        }
     }
     let mut request = Request::builder().method("POST").uri(path);
     for (name, value) in &headers {
@@ -1911,6 +2121,28 @@ rules:
         case.name
     );
     drop(held_permit);
+    if let Some(prior) = guard_prior {
+        // Only a successful candidate dispatch marks its step; every other path leaves the
+        // prior mark, if any, untouched.
+        let step = if prior == GuardPrior::None { 1 } else { 2 };
+        let expected = if case.expected_target == PlanTarget::Candidate
+            && case.candidate == CandidateBehavior::Success
+        {
+            Some(step)
+        } else if prior == GuardPrior::Dispatched {
+            Some(1)
+        } else {
+            None
+        };
+        let store = runtime.routing_snapshot().0.unwrap();
+        let task_ref = bowline_core::routing::task_reference(store.salt(), "routed-task").unwrap();
+        assert_eq!(
+            store.candidate_dispatched_step(&task_ref),
+            expected,
+            "{} candidate dispatch mark",
+            case.name
+        );
+    }
     assert_eq!(
         upstream_count.load(Ordering::Acquire),
         case.expected_original,
@@ -2129,6 +2361,33 @@ rules:
                     case.name
                 );
             }
+            RoutingSetup::CacheGuarded { expected, .. } => {
+                let target = if expected == bowline_core::routing::RoutingReason::RecentProgress {
+                    bowline_core::routing::RoutingTarget::Efficient
+                } else {
+                    bowline_core::routing::RoutingTarget::Capable
+                };
+                assert!(
+                    matches!(
+                        decision.routing.as_ref(),
+                        Some(bowline_core::ledger::AuthorityRoutingBindingV3::Decision {
+                            semantic_target,
+                            reason,
+                            source:
+                                bowline_core::ledger::RoutingDecisionSourceV3::TrustedImmediatePeer,
+                            ..
+                        }) if *semantic_target == target && *reason == expected
+                    ),
+                    "{} cache-guard binding: {:?}",
+                    case.name,
+                    decision.routing
+                );
+                assert_eq!(
+                    decision.routing, outcome.routing,
+                    "{} routing pair",
+                    case.name
+                );
+            }
             RoutingSetup::UnavailableMissingMetadata => {
                 assert!(
                     matches!(
@@ -2326,10 +2585,20 @@ fn candidate_router(
     });
     Router::new()
         .route("/v1/models", probe)
-        .fallback(any(move || {
+        .fallback(any(move |headers: HeaderMap| {
             let count = Arc::clone(&candidate_count);
             async move {
                 count.fetch_add(1, Ordering::AcqRel);
+                if headers
+                    .keys()
+                    .any(|name| name.as_str().starts_with("x-bowline-"))
+                {
+                    // A leaked Bowline header fails the case's status assertion.
+                    return Response::builder()
+                        .status(StatusCode::IM_A_TEAPOT)
+                        .body(Body::from("{}"))
+                        .unwrap();
+                }
                 match case.candidate {
                     CandidateBehavior::Success | CandidateBehavior::Connect => Response::builder()
                         .status(StatusCode::OK)
@@ -2500,7 +2769,13 @@ fn enforcement_source(
     let routing_profile = if case.routing == RoutingSetup::None {
         String::new()
     } else {
-        r#"
+        let cache_guard = if matches!(case.routing, RoutingSetup::CacheGuarded { .. }) {
+            "    cache_guard:\n      max_switches_per_task: 2\n      min_dwell_steps: 1\n      max_switch_context_tokens: 1000\n"
+        } else {
+            ""
+        };
+        format!(
+            r#"
 routing_profiles:
   - profile_id: stage-main
     kind: stage
@@ -2509,8 +2784,8 @@ routing_profiles:
     exploration_threshold: 2
     progress_threshold: 1
     default_target: capable
-"#
-        .to_owned()
+{cache_guard}"#
+        )
     };
     let routing_route = if case.routing == RoutingSetup::None {
         String::new()

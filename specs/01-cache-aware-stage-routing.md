@@ -52,7 +52,7 @@ routing_profiles:
 ## 4. Trusted Numeric Metadata & Evidence Binding
 - Optional header from trusted immediate peer: `x-bowline-context-tokens` (unsigned decimal integer, stripped before upstream forwarding, ignored from untrusted peers).
 - Update `target_reason_coherent` for the three new `RoutingReason` variants (all map strictly to `RoutingTarget::Capable`).
-- Schema-v3 authority decision evidence records the new `RoutingReason` cleanly; `bowline report --reprocessing` counts blocked switches separately so operators can audit how many cache-thrash switches were avoided.
+- Schema-v3 authority decision evidence records the new `RoutingReason` cleanly; `bowline report --reprocessing` counts cache-guard-blocked dispatched decisions separately (`cache_guard_blocked_decisions` and per-reason breakdown) so operators can audit how many guarded decisions were retained on `capable`.
 
 ## 5. Acceptance Criteria
 1. Deterministic unit + proptest coverage proving hysteresis prevents `capable ↔ efficient` oscillation under alternating signals.
