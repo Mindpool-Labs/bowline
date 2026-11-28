@@ -1,5 +1,6 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod advisory_observe;
 pub mod approval;
 pub mod attribution;
 pub mod billing;
