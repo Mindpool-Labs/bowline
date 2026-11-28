@@ -12,7 +12,7 @@ use crate::{
     config::OwnedCostCatalog,
     policy::{PolicyBundle, WorkloadIdentity},
     quality_run::{
-        CandidateErrorKind, CostEvaluatorStatus, QualityAttemptStatus, QualityOutcome,
+        CandidateErrorKind, CostEvaluatorStatus, JudgeTier, QualityAttemptStatus, QualityOutcome,
         QualityRunManifest,
     },
     supply::{Registry, SupplyClass, TaskClass},
@@ -1407,6 +1407,11 @@ pub enum PromotionBlocker {
     CostCeilingExceeded,
     PassRate,
     WilsonLowerBound,
+    /// A local pre-judge decided an outcome, but the bound pre-judge identity is not
+    /// quality-accepted.
+    PreJudgeNotQualityAccepted,
+    /// The judge is required, and the pre-judge has no System 2 judge to escalate to.
+    PreJudgeWithoutSystem2,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1782,6 +1787,38 @@ pub fn assess_promotion(
         blockers.insert(PromotionBlocker::RequiredJudgeError);
         evidence_pass = false;
     }
+    // A local pre-judge decision counts only when the bound `tackd` identity is
+    // quality-accepted, and a required judge needs a System 2 judge behind the pre-judge.
+    let provenance = &input.manifest.provenance;
+    let local_pre_judge = input
+        .outcomes
+        .iter()
+        .filter_map(|outcome| outcome.judge.as_ref())
+        .any(|judge| judge.judge_tier == Some(JudgeTier::LocalPreJudge));
+    let pre_judge_configured = provenance.pre_judge_config_digest.is_some()
+        || provenance.pre_judge_identity.is_some()
+        || input
+            .outcomes
+            .iter()
+            .filter_map(|outcome| outcome.judge.as_ref())
+            .any(|judge| judge.judge_tier.is_some() || judge.pre_judge.is_some());
+    let mut pre_judge_blocked = false;
+    if local_pre_judge
+        && !provenance
+            .pre_judge_identity
+            .as_ref()
+            .is_some_and(|identity| identity.quality_accepted)
+    {
+        blockers.insert(PromotionBlocker::PreJudgeNotQualityAccepted);
+        pre_judge_blocked = true;
+    }
+    if input.judge_required && pre_judge_configured && provenance.judge_config_digest.is_none() {
+        blockers.insert(PromotionBlocker::PreJudgeWithoutSystem2);
+        pre_judge_blocked = true;
+    }
+    if pre_judge_blocked {
+        evidence_pass = false;
+    }
     if capacity_gate == GateResult::Insufficient {
         evidence_pass = false;
     }
@@ -1803,7 +1840,7 @@ pub fn assess_promotion(
 
     let rate_failed = observed_pass_rate.is_some_and(|rate| rate < input.criteria.min_pass_rate);
     let wilson_failed = wilson.is_some_and(|value| value < input.criteria.min_wilson_lower_95);
-    let quality_gate = if quality_sample_count < input.criteria.min_samples {
+    let quality_gate = if quality_sample_count < input.criteria.min_samples || pre_judge_blocked {
         GateResult::Insufficient
     } else if rate_failed || wilson_failed || cost_failed {
         if rate_failed {
@@ -1927,6 +1964,109 @@ fn protocol_label(value: QualityProtocol) -> &'static str {
         QualityProtocol::Chat => "chat",
         QualityProtocol::Responses => "responses",
     }
+}
+
+/// Upper bound on one pre-judge request timeout.
+pub const MAX_PRE_JUDGE_TIMEOUT_MS: u64 = 30_000;
+/// Upper bound on one pre-judge reply. Equals the `tackd` request body limit.
+pub const MAX_PRE_JUDGE_RESPONSE_BYTES: usize = 131_072;
+/// Upper bound on one pre-judge request body. Equals the `tackd` request body limit.
+pub const MAX_PRE_JUDGE_REQUEST_BYTES: usize = 131_072;
+
+/// The local pre-judge transport. Only a `tackd` HTTP pack endpoint is supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CanaryPreJudgeKind {
+    TackLocalHttp,
+}
+
+/// Optional local pre-judge for the offline canary judge stage.
+///
+/// A `Selected` decision that clears the configured controls records the judge outcome locally
+/// and skips the System 2 judge. An `Uncertain` decision escalates to the System 2 judge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanaryPreJudgeConfig {
+    pub kind: CanaryPreJudgeKind,
+    /// The `tackd` HTTP root. `POST <base_url>/v1/pack/<pack_id>` decides one case.
+    pub base_url: String,
+    /// Names the environment variable that holds the 64-hex `tackd` bearer token.
+    pub authorization_env: String,
+    #[serde(default)]
+    pub remote_acknowledged: bool,
+    pub pack_id: String,
+    /// The pack question whose decision maps to the judge outcome.
+    pub question_id: String,
+    pub pass_label: String,
+    pub fail_label: String,
+    pub minimum_top_probability: f64,
+    pub minimum_margin: f64,
+    pub request_timeout_ms: u64,
+    pub max_response_bytes: usize,
+}
+
+impl CanaryPreJudgeConfig {
+    pub fn validate(&self) -> Result<(), QualityError> {
+        let invalid = QualityError::Invalid("pre_judge configuration");
+        let endpoint = crate::config::validate_credential_free_endpoint(
+            &self.base_url,
+            self.remote_acknowledged,
+            false,
+        )
+        .map_err(|_| invalid.clone())?;
+        // Only IP literals count as loopback: a resolved name is not a validated boundary.
+        let loopback = match endpoint.host() {
+            Some(url::Host::Ipv4(address)) => address.is_loopback(),
+            Some(url::Host::Ipv6(address)) => address.is_loopback(),
+            _ => false,
+        };
+        if ((!self.remote_acknowledged || endpoint.scheme() == "http") && !loopback)
+            // `base_url` is the HTTP root: the request path is fixed as `/v1/pack/<pack_id>`.
+            || endpoint.path() != "/"
+            || !pre_judge_env_name(&self.authorization_env)
+            || !tack_pack_id(&self.pack_id)
+            || ![&self.question_id, &self.pass_label, &self.fail_label]
+                .into_iter()
+                .all(|value| pre_judge_label(value))
+            || self.pass_label == self.fail_label
+            || ![self.minimum_top_probability, self.minimum_margin]
+                .into_iter()
+                .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+            || !(1..=MAX_PRE_JUDGE_TIMEOUT_MS).contains(&self.request_timeout_ms)
+            || !(1..=MAX_PRE_JUDGE_RESPONSE_BYTES).contains(&self.max_response_bytes)
+        {
+            return Err(invalid);
+        }
+        Ok(())
+    }
+}
+
+/// The `tackd` pack ID grammar: 1..=64 bytes of `[a-z0-9._-]`, starting with `[a-z0-9]`.
+fn tack_pack_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+fn pre_judge_label(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn pre_judge_env_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    value.len() <= 128
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_uppercase() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 #[cfg(test)]
@@ -2243,6 +2383,8 @@ mod tests {
                     input_tokens: Some(2),
                     output_tokens: Some(1),
                     cost_usd: None,
+                    judge_tier: None,
+                    pre_judge: None,
                 });
             }
             let manifest = promotion_manifest(&outcomes);
@@ -2425,6 +2567,8 @@ mod tests {
                 judge_config_digest: None,
                 judge_endpoint_digest: None,
                 judge_authorization_reference_digest: None,
+                pre_judge_config_digest: None,
+                pre_judge_identity: None,
             },
             planned_request_upper_bound: accepted,
             reserved_candidate_credits: accepted,
@@ -4104,6 +4248,8 @@ mod tests {
                     input_tokens: Some(2),
                     output_tokens: Some(1),
                     cost_usd: Some(0.001),
+                    judge_tier: None,
+                    pre_judge: None,
                 });
             }
             outcomes
@@ -4521,6 +4667,8 @@ mod tests {
                 input_tokens: Some(2),
                 output_tokens: Some(1),
                 cost_usd: Some(0.01),
+                judge_tier: None,
+                pre_judge: None,
             });
         }
         let manifest = promotion_manifest(&outcomes);
@@ -4601,5 +4749,225 @@ mod tests {
             format!("sha256:{:x}", Sha256::digest(bytes)),
             "sha256:72983047282c8da8aabedf31a8142b6247d4ea84095a1367d05254692e3720b6"
         );
+    }
+
+    fn local_pre_judge_outcomes() -> Vec<QualityOutcome> {
+        (1..=10)
+            .map(|sequence| {
+                let mut outcome = promotion_outcome(sequence, EvaluatorStatus::Pass);
+                outcome.judge = Some(JudgeOutcomeEvidence {
+                    required: true,
+                    subjective: true,
+                    status: EvaluatorStatus::Pass,
+                    score: None,
+                    threshold: 0.5,
+                    error_code: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_usd: Some(0.0),
+                    judge_tier: Some(JudgeTier::LocalPreJudge),
+                    pre_judge: Some(crate::quality_run::PreJudgeOutcomeEvidence {
+                        decision: crate::quality_run::PreJudgeDecision::Selected,
+                        uncertain_reason: None,
+                        top_probability: Some(0.97),
+                        margin: Some(0.94),
+                        error_code: None,
+                        latency_ms: Some(3),
+                    }),
+                });
+                outcome
+            })
+            .collect()
+    }
+
+    fn pre_judge_manifest(
+        outcomes: &[QualityOutcome],
+        quality_accepted: bool,
+        system2: bool,
+    ) -> crate::quality_run::QualityRunManifest {
+        let mut manifest = promotion_manifest(outcomes);
+        let provenance = &mut manifest.provenance;
+        provenance.pre_judge_config_digest = Some(format!("sha256:{}", "e".repeat(64)));
+        provenance.pre_judge_identity = Some(crate::quality_run::PreJudgeIdentity {
+            model_identity_sha256: format!("sha256:{}", "f".repeat(64)),
+            calibration_fit_sha256: Some(format!("sha256:{}", "1".repeat(64))),
+            quality_accepted,
+        });
+        if system2 {
+            let judge = Some(format!("sha256:{}", "d".repeat(64)));
+            provenance.judge_model_digest = judge.clone();
+            provenance.judge_rubric_digest = judge.clone();
+            provenance.judge_template_digest = judge.clone();
+            provenance.judge_config_digest = judge.clone();
+            provenance.judge_endpoint_digest = judge.clone();
+            provenance.judge_authorization_reference_digest = judge;
+        }
+        manifest
+    }
+
+    fn assess_pre_judge(manifest: &crate::quality_run::QualityRunManifest) -> PromotionAssessment {
+        assess_fixture(
+            manifest,
+            &local_pre_judge_outcomes(),
+            &[],
+            Some(true),
+            true,
+            true,
+            promotion_criteria(),
+            true,
+            1_000,
+        )
+        .assessment
+    }
+
+    #[test]
+    fn quality_pre_judge_without_quality_acceptance_never_promotes() {
+        let outcomes = local_pre_judge_outcomes();
+        let assessment = assess_pre_judge(&pre_judge_manifest(&outcomes, false, true));
+        assert_eq!(assessment.metrics.quality_pass_count, 10);
+        assert_eq!(
+            assessment.effective_verdict,
+            PromotionVerdict::InsufficientEvidence
+        );
+        assert_eq!(assessment.gates.quality, GateResult::Insufficient);
+        assert_eq!(
+            assessment.blockers,
+            vec![PromotionBlocker::PreJudgeNotQualityAccepted]
+        );
+
+        // A local decision without a bound identity is not quality-accepted either.
+        let mut unbound = pre_judge_manifest(&outcomes, true, true);
+        unbound.provenance.pre_judge_config_digest = None;
+        unbound.provenance.pre_judge_identity = None;
+        let assessment = assess_pre_judge(&unbound);
+        assert_ne!(assessment.effective_verdict, PromotionVerdict::Eligible);
+        assert!(assessment
+            .blockers
+            .contains(&PromotionBlocker::PreJudgeNotQualityAccepted));
+    }
+
+    #[test]
+    fn quality_required_pre_judge_without_system2_never_promotes() {
+        let outcomes = local_pre_judge_outcomes();
+        let assessment = assess_pre_judge(&pre_judge_manifest(&outcomes, true, false));
+        assert_eq!(
+            assessment.effective_verdict,
+            PromotionVerdict::InsufficientEvidence
+        );
+        assert_eq!(assessment.gates.quality, GateResult::Insufficient);
+        assert_eq!(
+            assessment.blockers,
+            vec![PromotionBlocker::PreJudgeWithoutSystem2]
+        );
+    }
+
+    #[test]
+    fn quality_accepted_pre_judge_with_system2_can_promote() {
+        let outcomes = local_pre_judge_outcomes();
+        let assessment = assess_pre_judge(&pre_judge_manifest(&outcomes, true, true));
+        assert_eq!(assessment.effective_verdict, PromotionVerdict::Eligible);
+        assert_eq!(assessment.gates.quality, GateResult::Pass);
+        assert!(assessment.blockers.is_empty());
+    }
+
+    fn pre_judge_config() -> CanaryPreJudgeConfig {
+        CanaryPreJudgeConfig {
+            kind: CanaryPreJudgeKind::TackLocalHttp,
+            base_url: "http://127.0.0.1:9000".into(),
+            authorization_env: "TACK_SERVER_TOKEN".into(),
+            remote_acknowledged: false,
+            pack_id: "canary-rubric-v1".into(),
+            question_id: "verdict".into(),
+            pass_label: "pass".into(),
+            fail_label: "fail".into(),
+            minimum_top_probability: 0.9,
+            minimum_margin: 0.25,
+            request_timeout_ms: 2_000,
+            max_response_bytes: 65_536,
+        }
+    }
+
+    #[test]
+    fn quality_canary_pre_judge_config_is_bounded_and_credential_free() {
+        assert!(pre_judge_config().validate().is_ok());
+        let valid: Vec<fn(&mut CanaryPreJudgeConfig)> = vec![
+            |value| value.base_url = "http://[::1]:9000/".into(),
+            |value| {
+                value.base_url = "https://tack.internal:9443".into();
+                value.remote_acknowledged = true;
+            },
+            |value| value.minimum_top_probability = 0.0,
+            |value| value.minimum_margin = 1.0,
+            |value| value.request_timeout_ms = MAX_PRE_JUDGE_TIMEOUT_MS,
+            |value| value.max_response_bytes = MAX_PRE_JUDGE_RESPONSE_BYTES,
+            |value| value.pack_id = "a".repeat(64),
+        ];
+        for mutate in valid {
+            let mut config = pre_judge_config();
+            mutate(&mut config);
+            assert!(config.validate().is_ok(), "{config:?}");
+        }
+        let invalid: Vec<fn(&mut CanaryPreJudgeConfig)> = vec![
+            // Remote endpoints need HTTPS and an explicit acknowledgement.
+            |value| value.base_url = "http://10.0.0.5:9000".into(),
+            |value| value.base_url = "https://tack.internal:9443".into(),
+            |value| {
+                value.base_url = "http://tack.internal:9000".into();
+                value.remote_acknowledged = true;
+            },
+            // No userinfo, query, fragment, or credential material in the endpoint.
+            |value| value.base_url = "http://user:pass@127.0.0.1:9000".into(),
+            |value| value.base_url = "http://127.0.0.1:9000/?token=x".into(),
+            |value| value.base_url = "http://127.0.0.1:9000/#frag".into(),
+            |value| value.base_url = "http://127.0.0.1:9000/bearer/".into(),
+            // Only IP-literal loopback is local, and `base_url` is the HTTP root.
+            |value| value.base_url = "http://localhost:9000".into(),
+            |value| {
+                value.base_url = "http://localhost:9000".into();
+                value.remote_acknowledged = true;
+            },
+            |value| value.base_url = "http://127.0.0.1:9000/prefix".into(),
+            |value| value.base_url = "http://127.0.0.1:9000/v1/".into(),
+            |value| value.base_url = "ftp://127.0.0.1:9000".into(),
+            |value| value.authorization_env = "tack_token".into(),
+            |value| value.authorization_env = String::new(),
+            |value| value.authorization_env = "A".repeat(129),
+            // The `tackd` pack ID grammar.
+            |value| value.pack_id = "Canary".into(),
+            |value| value.pack_id = "-canary".into(),
+            |value| value.pack_id = "canary/v1".into(),
+            |value| value.pack_id = "a".repeat(65),
+            |value| value.pack_id = String::new(),
+            |value| value.question_id = "verdict one".into(),
+            |value| value.pass_label = String::new(),
+            |value| value.fail_label = "x".repeat(65),
+            |value| value.fail_label = "pass".into(),
+            |value| value.minimum_top_probability = 1.5,
+            |value| value.minimum_top_probability = f64::NAN,
+            |value| value.minimum_margin = -0.1,
+            |value| value.request_timeout_ms = 0,
+            |value| value.request_timeout_ms = MAX_PRE_JUDGE_TIMEOUT_MS + 1,
+            |value| value.max_response_bytes = 0,
+            |value| value.max_response_bytes = MAX_PRE_JUDGE_RESPONSE_BYTES + 1,
+        ];
+        for mutate in invalid {
+            let mut config = pre_judge_config();
+            mutate(&mut config);
+            assert!(config.validate().is_err(), "{config:?}");
+        }
+        let yaml = "kind: tack-local-http\nbase_url: http://127.0.0.1:9000\nauthorization_env: TACK_SERVER_TOKEN\npack_id: canary-rubric-v1\nquestion_id: verdict\npass_label: pass\nfail_label: fail\nminimum_top_probability: 0.90\nminimum_margin: 0.25\nrequest_timeout_ms: 2000\nmax_response_bytes: 65536\n";
+        assert_eq!(
+            serde_yaml::from_str::<CanaryPreJudgeConfig>(yaml).unwrap(),
+            pre_judge_config()
+        );
+        for extra in ["unknown: true\n", "pack_id_body: x\n"] {
+            assert!(
+                serde_yaml::from_str::<CanaryPreJudgeConfig>(&format!("{yaml}{extra}")).is_err()
+            );
+        }
+        assert!(serde_yaml::from_str::<CanaryPreJudgeConfig>(
+            &yaml.replace("tack-local-http", "tack-remote-http")
+        )
+        .is_err());
     }
 }

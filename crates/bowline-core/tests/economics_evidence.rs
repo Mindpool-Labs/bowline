@@ -223,6 +223,8 @@ fn quality_report(run_id: &str) -> QualityReportV2 {
         judge_config_digest: None,
         judge_endpoint_digest: None,
         judge_authorization_reference_digest: None,
+        pre_judge_config_digest: None,
+        pre_judge_identity: None,
     };
     let evidence = QualityEvidenceOverlay {
         overlay_key: "quality-a:owned-cheap".into(),

@@ -8,6 +8,7 @@ pub(crate) const JUDGE_CONFIG_DOMAIN: &[u8] = b"bowline-canary-judge-config-v1";
 pub(crate) const JUDGE_ENDPOINT_DOMAIN: &[u8] = b"bowline-canary-judge-endpoint-v1";
 pub(crate) const JUDGE_AUTHORIZATION_REFERENCE_DOMAIN: &[u8] =
     b"bowline-canary-judge-authorization-reference-v1";
+pub(crate) const PRE_JUDGE_CONFIG_DOMAIN: &[u8] = b"bowline-canary-pre-judge-config-v1";
 
 pub(crate) fn digest(domain: &[u8], fields: &[&[u8]]) -> String {
     let mut digest = Sha256::new();
