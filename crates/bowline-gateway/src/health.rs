@@ -374,8 +374,36 @@ mod tests {
             assert!(!json.contains(forbidden), "leaked {forbidden}: {json}");
         }
 
-        let mut unsafe_route = enforcement;
+        let mut unsafe_route = enforcement.clone();
         unsafe_route.active_fail_closed_routes_on_unavailable_actuators = 1;
         assert!(!health.controlled_snapshot(&unsafe_route).ready);
+
+        // Retention counters are aggregate, and a failed compaction makes routing unready.
+        let routing = crate::routing_state::RoutingStateHealth {
+            ready: false,
+            capacity_exhausted: false,
+            active_tasks: 3,
+            active_task_capacity: 4,
+            segments: 1,
+            segment_capacity: 4,
+            evicted_tasks_total: 7,
+            compactions_completed_total: 2,
+            compactions_failed_total: 1,
+        };
+        let routed = PublicEnforcementHealth {
+            routing_configured: true,
+            routing: Some(routing),
+            ..enforcement
+        };
+        let snapshot = health.controlled_snapshot(&routed);
+        assert!(!snapshot.ready);
+        assert!(snapshot.degraded);
+        let json = serde_json::to_value(&snapshot).unwrap();
+        let routing_json = &json["enforcement"]["routing"];
+        assert_eq!(routing_json["evicted_tasks_total"], 7);
+        assert_eq!(routing_json["compactions_completed_total"], 2);
+        assert_eq!(routing_json["compactions_failed_total"], 1);
+        let text = json.to_string();
+        assert!(!text.contains("task_ref") && !text.contains("hmac-sha256"));
     }
 }

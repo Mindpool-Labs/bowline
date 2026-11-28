@@ -5,7 +5,7 @@
 //! upstream.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::{
@@ -14,15 +14,20 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(test)]
 use std::cell::Cell;
 
+use bowline_core::config::{
+    RoutingRetentionConfig, RoutingRetentionMode, MAX_ROUTING_IDLE_TASK_TTL_MS,
+};
 use bowline_core::ledger::{RoutingDecisionSourceV3, RoutingUnavailableCauseV3};
 use bowline_core::routing::{
-    select_stage_cache_aware, task_reference, RoutingReason, RoutingSelection, RoutingSignal,
-    RoutingStep, RoutingTarget, StageRoutingProfile,
+    select_stage_cache_aware_after_pruning, task_reference, PrunedRoutingHistory, RoutingReason,
+    RoutingSelection, RoutingSignal, RoutingStep, RoutingTarget, StageRoutingProfile,
+    MAX_RECENT_WINDOW,
 };
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
@@ -45,12 +50,60 @@ pub const DEFAULT_ROUTING_MAX_SEGMENTS: u32 = 16;
 // so without this bump it would reach `SaltFingerprintMismatch` — which reads as tampering —
 // instead of an honest "predates this build" refusal.
 const ROUTING_STATE_SCHEMA_VERSION: u32 = 4;
+// Written only under `compact-lru-ttl` retention. A schema-5 directory can hold a snapshot, tasks
+// whose oldest steps were removed, and tasks that resumed after eviction, none of which a schema-4
+// reader understands. A build without this schema refuses it as newer; this build refuses it under
+// `refuse-at-capacity` with a distinct error.
+const ROUTING_STATE_RETENTION_SCHEMA_VERSION: u32 = 5;
+const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+/// The prior state of the first step a task records after it was evicted or never seen.
+const RESUMED_STATE: &str = "resumed";
+const EMPTY_STATE: &str = "empty";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RoutingRetention {
+    /// Refuse new history once the task or segment budget is spent.
+    #[default]
+    RefuseAtCapacity,
+    /// Evict idle, then least-recently-used, tasks and compact the log into a snapshot.
+    CompactLruTtl {
+        idle_task_ttl_ms: u64,
+        compact_at_segment_ratio_ppm: u32,
+    },
+}
+
+impl RoutingRetention {
+    pub fn from_config(config: Option<&RoutingRetentionConfig>) -> Self {
+        match config {
+            Some(config) if config.mode == RoutingRetentionMode::CompactLruTtl => {
+                Self::CompactLruTtl {
+                    idle_task_ttl_ms: config.idle_task_ttl_ms,
+                    compact_at_segment_ratio_ppm: config.compact_at_segment_ratio_ppm,
+                }
+            }
+            _ => Self::RefuseAtCapacity,
+        }
+    }
+
+    fn compacts(self) -> bool {
+        matches!(self, Self::CompactLruTtl { .. })
+    }
+
+    fn schema_version(self) -> u32 {
+        if self.compacts() {
+            ROUTING_STATE_RETENTION_SCHEMA_VERSION
+        } else {
+            ROUTING_STATE_SCHEMA_VERSION
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoutingStateLimits {
     pub max_active_tasks: usize,
     pub segment_bytes: u64,
     pub max_segments: u32,
+    pub retention: RoutingRetention,
 }
 
 impl Default for RoutingStateLimits {
@@ -59,6 +112,7 @@ impl Default for RoutingStateLimits {
             max_active_tasks: DEFAULT_MAX_ACTIVE_TASKS,
             segment_bytes: DEFAULT_ROUTING_SEGMENT_BYTES,
             max_segments: DEFAULT_ROUTING_MAX_SEGMENTS,
+            retention: RoutingRetention::RefuseAtCapacity,
         }
     }
 }
@@ -93,25 +147,116 @@ pub struct RoutingStoredDecision {
     pub state_digest: String,
     pub decision_digest: String,
     pub replayed: bool,
+    /// The in-memory lifetime of the task entry that holds this step. Eviction ends a lifetime,
+    /// so a confirmation for an evicted task never matches the task that replaces it.
+    lifetime_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RoutingStateHealth {
     pub ready: bool,
-    /// Set when the store refused new history because its task or segment budget is spent. This
-    /// release does not reclaim: an operator resets the routing state directory. Distinct from
-    /// `failed`, which means the writer itself broke.
+    /// Set when the store refused new history because its task or segment budget is spent. Under
+    /// `refuse-at-capacity` the store does not reclaim: an operator resets the routing state
+    /// directory. Under `compact-lru-ttl` only a record larger than one segment sets it. Distinct
+    /// from `failed`, which means the writer itself broke.
     pub capacity_exhausted: bool,
     pub active_tasks: usize,
     pub active_task_capacity: usize,
     pub segments: usize,
     pub segment_capacity: u32,
+    /// Tasks removed by retention in this activation.
+    pub evicted_tasks_total: u64,
+    pub compactions_completed_total: u64,
+    /// A failed compaction also sets the writer failure, so `ready` is false.
+    pub compactions_failed_total: u64,
+}
+
+/// One task's bounded working state. Retention may remove the oldest steps; `base_step`,
+/// `base_state`, and `pruned` then stand for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskState {
+    /// The number of steps before `records[0]`.
+    base_step: u64,
+    /// The prior state of `records[0]`: `empty`, `resumed`, or the state digest of the last
+    /// removed step.
+    base_state: String,
+    pruned: PrunedRoutingHistory,
+    records: Vec<StoredRecord>,
+    last_seen_unix_ms: u64,
+    /// The order of last use in this activation. Lower is less recent.
+    last_seen_seq: u64,
+    /// Unique per task entry in this activation. Never persisted.
+    lifetime_id: u64,
+}
+
+impl TaskState {
+    fn new(base_step: u64, base_state: &str) -> Self {
+        Self {
+            base_step,
+            base_state: base_state.into(),
+            pruned: PrunedRoutingHistory::default(),
+            records: Vec::new(),
+            last_seen_unix_ms: 0,
+            last_seen_seq: 0,
+            lifetime_id: 0,
+        }
+    }
+
+    fn last_step(&self) -> u64 {
+        self.base_step.saturating_add(self.records.len() as u64)
+    }
+
+    /// The step id that must come next, or `None` once the step space is spent.
+    fn next_step(&self) -> Option<u64> {
+        self.base_step
+            .checked_add(self.records.len() as u64)?
+            .checked_add(1)
+    }
+
+    fn record(&self, step_id: u64) -> Option<&StoredRecord> {
+        let index = step_id.checked_sub(self.base_step.checked_add(1)?)?;
+        self.records.get(usize::try_from(index).ok()?)
+    }
+
+    fn last_state(&self) -> &str {
+        self.records
+            .last()
+            .map(|record| record.state_digest.as_str())
+            .unwrap_or(&self.base_state)
+    }
+
+    /// Keeps the most recent `MAX_RECENT_WINDOW` steps. That covers every profile window and
+    /// every dwell bound, and `pruned` keeps the switch count exact.
+    fn retain_recent_window(&mut self) {
+        let Some(removed) = self.records.len().checked_sub(MAX_RECENT_WINDOW) else {
+            return;
+        };
+        if removed == 0 {
+            return;
+        }
+        let dropped = self.records.drain(..removed).collect::<Vec<_>>();
+        self.pruned
+            .extend(dropped.iter().map(|record| record.target));
+        self.base_step += removed as u64;
+        self.base_state = dropped
+            .last()
+            .expect("at least one step was removed")
+            .state_digest
+            .clone();
+    }
 }
 
 #[derive(Default)]
 struct StateData {
-    tasks: BTreeMap<String, Vec<StoredRecord>>,
+    tasks: BTreeMap<String, TaskState>,
     segments: Vec<SegmentState>,
+    snapshot: Option<SnapshotRef>,
+    next_seq: u64,
+    /// The last task lifetime assigned in this activation.
+    last_lifetime_id: u64,
+    evicted_tasks_total: u64,
+    compactions_completed_total: u64,
+    compactions_failed_total: u64,
     failed: bool,
     /// Set by every refusal for capacity and cleared by the next successful commit. Never
     /// persisted: a restart re-derives it from the first refusal after recovery.
@@ -141,6 +286,41 @@ struct StateMetadata {
     // `salt_fingerprint`; never the salt itself, so it discloses nothing if it ever leaked.
     #[serde(default)]
     salt_digest: String,
+    /// The committed snapshot, schema 5 only. Absent, it is not serialized, so schema-4 metadata
+    /// keeps its earlier bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<SnapshotRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotRef {
+    generation: u64,
+    bytes: u64,
+    /// CRC-32 over the whole snapshot file.
+    crc32: u32,
+    /// The index of the first log segment after this snapshot.
+    next_segment: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotHeader {
+    schema_version: u32,
+    generation: u64,
+    salt_digest: String,
+    tasks: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotTask {
+    task_ref: String,
+    base_step: u64,
+    base_state: String,
+    pruned: PrunedRoutingHistory,
+    last_seen_unix_ms: u64,
+    records: Vec<StoredRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +362,9 @@ enum MetadataFailurePoint {
     AfterCommittedMarker,
     AfterJournalUnlink,
     AfterStaleMetadataUnlink,
+    BeforeSnapshotRename,
+    BeforeCompactionJournalCommit,
+    AfterCompactionJournalCommit,
 }
 
 #[cfg(test)]
@@ -238,6 +421,10 @@ pub enum RoutingStateError {
         "routing state was written by a newer Bowline release and must not be deleted; roll forward instead"
     )]
     NewerRoutingStateSchema,
+    #[error(
+        "routing state was written under compact-lru-ttl retention; re-enable that mode rather than deleting the state"
+    )]
+    RetentionModeDowngrade,
     #[error("routing state salt does not match the fingerprint recorded in its metadata")]
     SaltFingerprintMismatch,
     #[error("routing state salt file is all zero and cannot be used as a key")]
@@ -269,6 +456,7 @@ impl RoutingStateError {
             | Self::Invalid
             | Self::LegacyTaskReferenceSchema
             | Self::NewerRoutingStateSchema
+            | Self::RetentionModeDowngrade
             | Self::SaltFingerprintMismatch
             | Self::AllZeroRoutingStateSalt
             | Self::MissingRoutingStateSalt => None,
@@ -294,6 +482,16 @@ impl RoutingStateStore {
             || limits.segment_bytes > bowline_core::ledger::MAX_SEGMENT_BYTES
             || limits.max_segments == 0
             || limits.max_segments > bowline_core::ledger::MAX_SEGMENTS
+            || matches!(
+                limits.retention,
+                RoutingRetention::CompactLruTtl {
+                    idle_task_ttl_ms,
+                    compact_at_segment_ratio_ppm,
+                } if idle_task_ttl_ms == 0
+                    || idle_task_ttl_ms > MAX_ROUTING_IDLE_TASK_TTL_MS
+                    || compact_at_segment_ratio_ppm == 0
+                    || compact_at_segment_ratio_ppm > 1_000_000
+            )
         {
             return Err(RoutingStateError::Invalid);
         }
@@ -302,15 +500,31 @@ impl RoutingStateStore {
         let writer_lock = acquire_writer_lock(&root)?;
         check_schema_direction_before_salt(&root, limits)?;
         let salt = load_or_create_salt(&root)?;
-        let data = recover(&root, limits, &salt)?;
-        write_metadata(&root, &data.segments, &salt)?;
-        Ok(Self {
+        let (data, recovered_schema) = recover(&root, limits, &salt)?;
+        // Schema-4 history was validated under schema-4 rules. Retention converts it to a
+        // snapshot before it writes any schema-5 metadata, so a schema-5 log never holds a record
+        // that schema-5 rules reject.
+        let convert = limits.retention.compacts()
+            && recovered_schema == Some(ROUTING_STATE_SCHEMA_VERSION)
+            && !data.segments.is_empty();
+        if !convert {
+            write_metadata_value(
+                &root,
+                &metadata_for(limits, &data.segments, data.snapshot, &salt),
+                false,
+            )?;
+        }
+        let store = Self {
             root,
             limits,
             data: Mutex::new(data),
             salt,
             _writer_lock: writer_lock,
-        })
+        };
+        if convert {
+            store.convert_schema_four()?;
+        }
+        Ok(store)
     }
 
     /// The per-install salt generated at store creation. Never persisted anywhere but the
@@ -391,15 +605,24 @@ impl RoutingStateStore {
         if data.failed {
             return Err(RoutingStateError::WriterFailure);
         }
-        let history = data.tasks.get(&task_ref);
-        if history.is_none() && data.tasks.len() >= self.limits.max_active_tasks {
-            data.capacity_exhausted = true;
-            return Err(RoutingStateError::Capacity);
+        let compacts = self.limits.retention.compacts();
+        let mut compacted = false;
+        if self.compaction_due(&data, &task_ref) {
+            self.compact_or_fail(&mut data, &task_ref)?;
+            compacted = true;
         }
-        if let Some(history) = history {
-            let expected = history.len() as u64 + 1;
-            if step_id <= history.len() as u64 {
-                let prior = &history[(step_id - 1) as usize];
+        let now = now_unix_ms();
+        let mut resumed = false;
+        match data.tasks.get(&task_ref) {
+            None if data.tasks.len() >= self.limits.max_active_tasks => {
+                data.capacity_exhausted = true;
+                return Err(RoutingStateError::Capacity);
+            }
+            Some(task) if step_id <= task.last_step() => {
+                // A step that retention removed can no longer be compared, so it conflicts.
+                let Some(prior) = task.record(step_id) else {
+                    return Err(RoutingStateError::StepConflict);
+                };
                 // The source is part of the step identity: the local decision API and the
                 // inference path never silently reuse each other's commitment.
                 if prior.route_digest == route_digest
@@ -408,8 +631,8 @@ impl RoutingStateStore {
                     && prior.context_tokens == context_tokens
                     && prior.source == source
                 {
-                    return Ok(RoutingStoredDecision {
-                        task_ref,
+                    let decision = RoutingStoredDecision {
+                        task_ref: task_ref.clone(),
                         step_id,
                         profile_digest: prior.profile_digest.clone(),
                         target: prior.target,
@@ -418,17 +641,29 @@ impl RoutingStateStore {
                         state_digest: prior.state_digest.clone(),
                         decision_digest: prior.decision_digest.clone(),
                         replayed: true,
-                    });
+                        lifetime_id: task.lifetime_id,
+                    };
+                    touch(&mut data, &task_ref, now);
+                    return Ok(decision);
                 }
                 return Err(RoutingStateError::StepConflict);
             }
-            if step_id != expected {
+            Some(task) if task.next_step() != Some(step_id) => {
                 return Err(RoutingStateError::StepConflict);
             }
-        } else if step_id != 1 {
-            return Err(RoutingStateError::StepConflict);
+            Some(_) => {}
+            None if step_id == 1 => {}
+            // Under retention an unknown task past step 1 is a task that was evicted, or a stale
+            // retry of one.
+            None if compacts => resumed = true,
+            None => return Err(RoutingStateError::StepConflict),
         }
-        let records = history.map(Vec::as_slice).unwrap_or_default();
+        // Under retention an absent task may be an evicted one that returns at any step, step 1
+        // included. It starts fresh with no prior progress and never selects efficient.
+        let fresh_start = compacts && !data.tasks.contains_key(&task_ref);
+        let task = data.tasks.get(&task_ref);
+        let records = task.map(|task| task.records.as_slice()).unwrap_or_default();
+        let pruned = task.map(|task| task.pruned).unwrap_or_default();
         let prior_steps = records
             .iter()
             .map(|record| RoutingStep {
@@ -442,8 +677,9 @@ impl RoutingStateStore {
         let prior_candidate_dispatched = records
             .last()
             .is_some_and(|last| data.candidate_dispatched.get(&task_ref) == Some(&last.step_id));
-        let RoutingSelection { target, reason } = select_stage_cache_aware(
+        let selection = select_stage_cache_aware_after_pruning(
             profile,
+            pruned,
             &prior_steps,
             &prior_targets,
             &current,
@@ -451,10 +687,20 @@ impl RoutingStateStore {
             prior_candidate_dispatched,
         )
         .map_err(|_| RoutingStateError::Invalid)?;
-        let prior_state = records
-            .last()
-            .map(|record| record.state_digest.as_str())
-            .unwrap_or("empty");
+        let RoutingSelection { target, reason } =
+            if fresh_start && selection.target == RoutingTarget::Efficient {
+                RoutingSelection {
+                    target: RoutingTarget::Capable,
+                    reason: RoutingReason::DefaultCapable,
+                }
+            } else {
+                selection
+            };
+        let prior_state = match task {
+            Some(task) => task.last_state(),
+            None if resumed => RESUMED_STATE,
+            None => EMPTY_STATE,
+        };
         let state_digest = state_digest(StateDigestInput {
             prior_state,
             task_ref: &task_ref,
@@ -495,7 +741,17 @@ impl RoutingStateStore {
         };
         // The rollback journal is the first durable mutation. It names both the old committed
         // prefix and the exact next prefix, so a failed call can never become a later decision.
-        let segments = match planned_segments(&record, self.limits, &data.segments) {
+        let mut planned = planned_segments(&record, self.limits, &data.segments, data.snapshot);
+        // Compaction keeps this task and its selection inputs, so the record stays valid.
+        if planned == Err(RoutingStateError::Capacity)
+            && compacts
+            && !compacted
+            && !data.segments.is_empty()
+        {
+            self.compact_or_fail(&mut data, &task_ref)?;
+            planned = planned_segments(&record, self.limits, &data.segments, data.snapshot);
+        }
+        let segments = match planned {
             Ok(segments) => segments,
             Err(RoutingStateError::Capacity) => {
                 data.capacity_exhausted = true;
@@ -509,8 +765,8 @@ impl RoutingStateStore {
         let mut journal = MetadataCommitJournal {
             schema_version: METADATA_COMMIT_JOURNAL_SCHEMA_VERSION,
             phase: MetadataCommitPhase::Rollback,
-            committed: metadata_from_segments(&data.segments, &self.salt),
-            pending: metadata_from_segments(&segments, &self.salt),
+            committed: metadata_for(self.limits, &data.segments, data.snapshot, &self.salt),
+            pending: metadata_for(self.limits, &segments, data.snapshot, &self.salt),
         };
         if write_metadata_commit_journal(&self.root, &journal)
             .and_then(|_| fail_metadata_at(MetadataFailurePoint::BeforeSegmentMutation))
@@ -519,18 +775,24 @@ impl RoutingStateStore {
             data.failed = true;
             return Err(RoutingStateError::WriterFailure);
         }
-        if append_record(&self.root, &record, self.limits, &data.segments)
-            .and_then(|actual| {
-                if actual == segments {
-                    Ok(())
-                } else {
-                    Err(RoutingStateError::Corrupt)
-                }
-            })
-            .and_then(|_| fail_metadata_at(MetadataFailurePoint::AfterFrameSync))
-            .and_then(|_| write_metadata_value(&self.root, &journal.pending, false))
-            .and_then(|_| fail_metadata_at(MetadataFailurePoint::AfterMetadataPublish))
-            .is_err()
+        if append_record(
+            &self.root,
+            &record,
+            self.limits,
+            &data.segments,
+            data.snapshot,
+        )
+        .and_then(|actual| {
+            if actual == segments {
+                Ok(())
+            } else {
+                Err(RoutingStateError::Corrupt)
+            }
+        })
+        .and_then(|_| fail_metadata_at(MetadataFailurePoint::AfterFrameSync))
+        .and_then(|_| write_metadata_value(&self.root, &journal.pending, false))
+        .and_then(|_| fail_metadata_at(MetadataFailurePoint::AfterMetadataPublish))
+        .is_err()
         {
             data.failed = true;
             return Err(RoutingStateError::WriterFailure);
@@ -547,7 +809,22 @@ impl RoutingStateStore {
         let _ = fail_metadata_at(MetadataFailurePoint::AfterJournalUnlink);
         let _ = sync_directory(&self.root);
         data.segments = segments;
-        data.tasks.entry(task_ref.clone()).or_default().push(record);
+        if !data.tasks.contains_key(&task_ref) {
+            let base_state = if resumed { RESUMED_STATE } else { EMPTY_STATE };
+            data.insert_task(task_ref.clone(), TaskState::new(step_id - 1, base_state));
+        }
+        let task = data
+            .tasks
+            .get_mut(&task_ref)
+            .expect("the task was inserted");
+        task.records.push(record);
+        // Retention bounds the window at every commit, so replay and conflicts do not depend on
+        // when the last compaction ran.
+        if compacts {
+            task.retain_recent_window();
+        }
+        let lifetime_id = task.lifetime_id;
+        touch(&mut data, &task_ref, now);
         data.capacity_exhausted = false;
         Ok(RoutingStoredDecision {
             task_ref,
@@ -559,32 +836,180 @@ impl RoutingStateStore {
             state_digest,
             decision_digest,
             replayed: false,
+            lifetime_id,
         })
+    }
+
+    fn compaction_due(&self, data: &StateData, task_ref: &str) -> bool {
+        let RoutingRetention::CompactLruTtl {
+            compact_at_segment_ratio_ppm,
+            ..
+        } = self.limits.retention
+        else {
+            return false;
+        };
+        if !data.tasks.contains_key(task_ref) && data.tasks.len() >= self.limits.max_active_tasks {
+            return true;
+        }
+        let used = data
+            .segments
+            .iter()
+            .map(|segment| u128::from(segment.bytes))
+            .sum::<u128>();
+        let capacity = u128::from(self.limits.segment_bytes) * u128::from(self.limits.max_segments);
+        used * 1_000_000 >= capacity * u128::from(compact_at_segment_ratio_ppm)
+    }
+
+    /// Any compaction error fails the writer closed. The prior snapshot and log stay committed
+    /// until the commit marker, and recovery finishes or rolls back the transition.
+    fn compact_or_fail(
+        &self,
+        data: &mut StateData,
+        protect: &str,
+    ) -> Result<(), RoutingStateError> {
+        match self.compact(data, Compaction::Retain { protect }) {
+            Ok(()) => {
+                data.compactions_completed_total += 1;
+                Ok(())
+            }
+            Err(_) => {
+                data.compactions_failed_total += 1;
+                data.failed = true;
+                Err(RoutingStateError::WriterFailure)
+            }
+        }
+    }
+
+    /// Replaces the log with a snapshot. A `Retain` compaction first evicts idle tasks, then
+    /// least-recently-used tasks down to 75% of `max_active_tasks`; `protect` is the task of the
+    /// current request and is never evicted. Every surviving task keeps its recent window.
+    fn compact(&self, data: &mut StateData, kind: Compaction<'_>) -> Result<(), RoutingStateError> {
+        let RoutingRetention::CompactLruTtl {
+            idle_task_ttl_ms, ..
+        } = self.limits.retention
+        else {
+            return Err(RoutingStateError::Invalid);
+        };
+        let mut by_recency = data.tasks.iter().collect::<Vec<_>>();
+        by_recency.sort_by_key(|(_, task)| task.last_seen_seq);
+        let mut evicted = BTreeSet::new();
+        let committed_schema = match kind {
+            Compaction::Retain { protect } => {
+                let now = now_unix_ms();
+                let target = self.limits.max_active_tasks.saturating_mul(3) / 4;
+                evicted = by_recency
+                    .iter()
+                    .filter(|(task_ref, task)| {
+                        task_ref.as_str() != protect
+                            && now.saturating_sub(task.last_seen_unix_ms) > idle_task_ttl_ms
+                    })
+                    .map(|(task_ref, _)| task_ref.as_str())
+                    .collect::<BTreeSet<_>>();
+                let mut remaining = data.tasks.len() - evicted.len();
+                for (task_ref, _) in &by_recency {
+                    if remaining <= target {
+                        break;
+                    }
+                    if task_ref.as_str() != protect && evicted.insert(task_ref.as_str()) {
+                        remaining -= 1;
+                    }
+                }
+                self.limits.retention.schema_version()
+            }
+            Compaction::ConvertSchemaFour => ROUTING_STATE_SCHEMA_VERSION,
+        };
+        let survivors = by_recency
+            .iter()
+            .filter(|(task_ref, _)| !evicted.contains(task_ref.as_str()))
+            .map(|(task_ref, task)| {
+                let mut task = (*task).clone();
+                task.retain_recent_window();
+                ((*task_ref).clone(), task)
+            })
+            .collect::<Vec<_>>();
+        let evicted_count = evicted.len() as u64;
+        let generation = match data.snapshot {
+            Some(snapshot) => snapshot
+                .generation
+                .checked_add(1)
+                .ok_or(RoutingStateError::Capacity)?,
+            None => 1,
+        };
+        let next_segment = next_segment_index(data.segments.last().map(|s| s.index), data.snapshot)
+            .ok_or(RoutingStateError::Capacity)?;
+        let bytes = encode_snapshot(generation, &self.salt, &survivors)?;
+        let mut crc = Hasher::new();
+        crc.update(&bytes);
+        let snapshot = SnapshotRef {
+            generation,
+            bytes: bytes.len() as u64,
+            crc32: crc.finalize(),
+            next_segment,
+        };
+        let mut journal = MetadataCommitJournal {
+            schema_version: METADATA_COMMIT_JOURNAL_SCHEMA_VERSION,
+            phase: MetadataCommitPhase::Rollback,
+            committed: StateMetadata {
+                schema_version: committed_schema,
+                ..metadata_for(self.limits, &data.segments, data.snapshot, &self.salt)
+            },
+            pending: metadata_for(self.limits, &[], Some(snapshot), &self.salt),
+        };
+        write_metadata_commit_journal(&self.root, &journal)?;
+        write_snapshot(&self.root, generation, &bytes)?;
+        write_metadata_value(&self.root, &journal.pending, false)?;
+        fail_metadata_at(MetadataFailurePoint::BeforeCompactionJournalCommit)?;
+        journal.phase = MetadataCommitPhase::Committed;
+        write_metadata_commit_journal_value(&self.root, &journal)?;
+        // The snapshot is the committed state from here. A later cleanup error still fails the
+        // writer closed, and recovery repeats the cleanup from the committed marker.
+        let obsolete_segments = std::mem::take(&mut data.segments);
+        let obsolete_snapshot = data.snapshot.replace(snapshot);
+        data.tasks = survivors.into_iter().collect();
+        let tasks = &data.tasks;
+        data.candidate_dispatched
+            .retain(|task_ref, _| tasks.contains_key(task_ref));
+        data.evicted_tasks_total += evicted_count;
+        fail_metadata_at(MetadataFailurePoint::AfterCompactionJournalCommit)?;
+        for segment in obsolete_segments {
+            remove_obsolete(&segment_path(&self.root, segment.index))?;
+        }
+        if let Some(old) = obsolete_snapshot {
+            remove_obsolete(&snapshot_path(&self.root, old.generation))?;
+        }
+        sync_directory(&self.root)?;
+        fs::remove_file(self.root.join(METADATA_COMMIT_JOURNAL))
+            .map_err(|_| RoutingStateError::Io)?;
+        sync_directory(&self.root)
     }
 
     /// Records that the request for an accepted `efficient` step reached the candidate. Only a
     /// confirmed candidate dispatch on an authority-granting route may call this. The fact lives
     /// in memory for this activation only, so recovery never assumes a warm candidate cache.
-    /// An unknown task, an unaccepted step, or a `capable` step is ignored.
-    pub fn record_candidate_dispatch(&self, task_ref: &str, step_id: u64) {
+    /// An unknown task, an unaccepted step, or a `capable` step is ignored. So is a decision from
+    /// an earlier lifetime of the task or one whose decision digest differs from the accepted
+    /// step: a delayed confirmation never marks a task that replaced an evicted one.
+    pub fn record_candidate_dispatch(&self, decision: &RoutingStoredDecision) {
         let mut data = self
             .data
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let accepted_efficient = data.tasks.get(task_ref).is_some_and(|records| {
-            step_id
-                .checked_sub(1)
-                .and_then(|index| records.get(usize::try_from(index).ok()?))
-                .is_some_and(|record| record.target == RoutingTarget::Efficient)
-        });
+        let accepted_efficient = decision.target == RoutingTarget::Efficient
+            && data.tasks.get(&decision.task_ref).is_some_and(|task| {
+                task.lifetime_id == decision.lifetime_id
+                    && task.record(decision.step_id).is_some_and(|record| {
+                        record.target == RoutingTarget::Efficient
+                            && record.decision_digest == decision.decision_digest
+                    })
+            });
         if !accepted_efficient {
             return;
         }
         let latest = data
             .candidate_dispatched
-            .entry(task_ref.to_owned())
-            .or_insert(step_id);
-        *latest = (*latest).max(step_id);
+            .entry(decision.task_ref.clone())
+            .or_insert(decision.step_id);
+        *latest = (*latest).max(decision.step_id);
     }
 
     #[cfg(test)]
@@ -595,6 +1020,39 @@ impl RoutingStateStore {
             .candidate_dispatched
             .get(task_ref)
             .copied()
+    }
+
+    /// Moves a validated schema-4 log into a schema-5 snapshot and evicts nothing. Every log
+    /// record of a schema-5 store is then written under retention rules.
+    fn convert_schema_four(&self) -> Result<(), RoutingStateError> {
+        let mut data = self
+            .data
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.compact(&mut data, Compaction::ConvertSchemaFour)
+    }
+
+    /// Compacts now, as the decision path does when retention is due. No task is protected.
+    #[cfg(test)]
+    fn compact_for_test(&self) -> Result<(), RoutingStateError> {
+        let mut data = self
+            .data
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if data.failed {
+            return Err(RoutingStateError::WriterFailure);
+        }
+        self.compact_or_fail(&mut data, "")
+    }
+
+    #[cfg(test)]
+    fn next_segment_for_test(&self) -> u32 {
+        let data = self
+            .data
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        next_segment_index(data.segments.last().map(|s| s.index), data.snapshot)
+            .expect("segment index in range")
     }
 
     pub fn active_tasks(&self) -> usize {
@@ -617,7 +1075,65 @@ impl RoutingStateStore {
             active_task_capacity: self.limits.max_active_tasks,
             segments: data.segments.len(),
             segment_capacity: self.limits.max_segments,
+            evicted_tasks_total: data.evicted_tasks_total,
+            compactions_completed_total: data.compactions_completed_total,
+            compactions_failed_total: data.compactions_failed_total,
         }
+    }
+}
+
+impl StateData {
+    /// Inserts a task entry under a new lifetime. Returns false if the task already exists.
+    fn insert_task(&mut self, task_ref: String, mut task: TaskState) -> bool {
+        self.last_lifetime_id += 1;
+        task.lifetime_id = self.last_lifetime_id;
+        self.tasks.insert(task_ref, task).is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Compaction<'a> {
+    /// Retention compaction. `protect` is never evicted.
+    Retain { protect: &'a str },
+    /// The one-time move of a schema-4 log into the first schema-5 snapshot.
+    ConvertSchemaFour,
+}
+
+fn touch(data: &mut StateData, task_ref: &str, now: u64) {
+    let seq = data.next_seq;
+    data.next_seq += 1;
+    if let Some(task) = data.tasks.get_mut(task_ref) {
+        task.last_seen_unix_ms = now;
+        task.last_seen_seq = seq;
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW_UNIX_MS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_now_unix_ms(now: u64) {
+    TEST_NOW_UNIX_MS.with(|clock| clock.set(Some(now)));
+}
+
+fn now_unix_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW_UNIX_MS.with(Cell::get) {
+        return now;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// The index of the next log segment: after the last segment, else the one the snapshot names.
+fn next_segment_index(last: Option<u32>, snapshot: Option<SnapshotRef>) -> Option<u32> {
+    match last {
+        Some(index) => index.checked_add(1),
+        None => Some(snapshot.map_or(0, |snapshot| snapshot.next_segment)),
     }
 }
 
@@ -732,10 +1248,11 @@ fn append_record(
     record: &StoredRecord,
     limits: RoutingStateLimits,
     existing: &[SegmentState],
+    snapshot: Option<SnapshotRef>,
 ) -> Result<Vec<SegmentState>, RoutingStateError> {
     let payload = serde_json::to_vec(record).map_err(|_| RoutingStateError::Invalid)?;
     let length = u32::try_from(payload.len()).map_err(|_| RoutingStateError::Invalid)?;
-    let mut segments = planned_segments(record, limits, existing)?;
+    let mut segments = planned_segments(record, limits, existing, snapshot)?;
     if segments.len() > existing.len() {
         let index = segments.last().expect("planned rotation has segment").index;
         let path = segment_path(root, index);
@@ -759,6 +1276,7 @@ fn planned_segments(
     record: &StoredRecord,
     limits: RoutingStateLimits,
     existing: &[SegmentState],
+    snapshot: Option<SnapshotRef>,
 ) -> Result<Vec<SegmentState>, RoutingStateError> {
     let payload = serde_json::to_vec(record).map_err(|_| RoutingStateError::Invalid)?;
     let frame_bytes = u64::try_from(payload.len())
@@ -776,16 +1294,8 @@ fn planned_segments(
         if segments.len() >= limits.max_segments as usize {
             return Err(RoutingStateError::Capacity);
         }
-        let index = segments
-            .last()
-            .map(|segment| {
-                segment
-                    .index
-                    .checked_add(1)
-                    .ok_or(RoutingStateError::Capacity)
-            })
-            .transpose()?
-            .unwrap_or(0);
+        let index = next_segment_index(segments.last().map(|segment| segment.index), snapshot)
+            .ok_or(RoutingStateError::Capacity)?;
         segments.push(SegmentState { index, bytes: 0 });
     }
     let active = segments.last_mut().expect("a segment was allocated");
@@ -796,29 +1306,57 @@ fn planned_segments(
     Ok(segments)
 }
 
+/// Returns the recovered state and the schema of the metadata it was recovered from.
 fn recover(
     root: &Path,
     limits: RoutingStateLimits,
     salt: &[u8; 32],
-) -> Result<StateData, RoutingStateError> {
+) -> Result<(StateData, Option<u32>), RoutingStateError> {
     cleanup_orphan_temps(root)?;
     if let Some(journal) = load_metadata_commit_journal(root, limits, salt)? {
         recover_metadata_journal(root, limits, &journal, salt)?;
     }
     let metadata = load_metadata(root, limits, salt)?;
+    if metadata.as_ref().is_some_and(|metadata| {
+        metadata.schema_version == ROUTING_STATE_RETENTION_SCHEMA_VERSION
+            && !limits.retention.compacts()
+    }) {
+        return Err(RoutingStateError::RetentionModeDowngrade);
+    }
+    let schema = metadata.as_ref().map(|metadata| metadata.schema_version);
+    // Each log is replayed under the rules of the schema that wrote it. Only schema 5 accepts a
+    // task that starts past step 1, and it rejects a first step that selects efficient.
+    let retention_rules = schema == Some(ROUTING_STATE_RETENTION_SCHEMA_VERSION);
+    let snapshot = metadata.as_ref().and_then(|metadata| metadata.snapshot);
+    // Exactly the committed snapshot may exist. Any other one was never committed, or its
+    // transition left no journal behind to finish it.
+    let snapshots = snapshot_paths(root)?;
+    if snapshots.len() > 1
+        || snapshots.first().map(|(generation, _)| *generation)
+            != snapshot.map(|snapshot| snapshot.generation)
+    {
+        return Err(RoutingStateError::Corrupt);
+    }
     let mut paths = segment_paths(root)?;
     if paths.len() > limits.max_segments as usize {
         return Err(RoutingStateError::Capacity);
     }
     paths.sort_by_key(|(index, _)| *index);
+    let first_index = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.segments.first().map(|segment| segment.index))
+        .unwrap_or_else(|| snapshot.map_or(0, |snapshot| snapshot.next_segment));
     if paths
         .iter()
         .enumerate()
-        .any(|(position, (index, _))| *index != position as u32)
+        .any(|(position, (index, _))| u64::from(*index) != u64::from(first_index) + position as u64)
     {
         return Err(RoutingStateError::Corrupt);
     }
     let mut data = StateData::default();
+    if let Some(snapshot) = snapshot {
+        load_snapshot(root, limits, snapshot, salt, &mut data)?;
+    }
     let committed = metadata
         .as_ref()
         .map(|metadata| metadata.segments.as_slice())
@@ -828,6 +1366,7 @@ fn recover(
         // unavailable is safer than ever replaying a decision which the caller did not receive.
         return Err(RoutingStateError::Corrupt);
     }
+    let now = now_unix_ms();
     // Metadata is the sole durable commit point. Frames beyond the recorded byte boundary were
     // never returned to a caller, including the case where the metadata rename failed after a
     // segment sync. They must not become decisions after restart.
@@ -864,15 +1403,29 @@ fn recover(
             return Err(RoutingStateError::Corrupt);
         }
         for record in records {
-            let history = data.tasks.entry(record.task_ref.clone()).or_default();
-            if record.step_id != history.len() as u64 + 1 {
-                return Err(RoutingStateError::Corrupt);
+            let task_ref = record.task_ref.clone();
+            if !data.tasks.contains_key(&task_ref) {
+                let task = match record.step_id {
+                    1 => TaskState::new(0, EMPTY_STATE),
+                    // Only retention accepts a task that resumes past step 1.
+                    step if retention_rules && step > 1 => TaskState::new(step - 1, RESUMED_STATE),
+                    _ => return Err(RoutingStateError::Corrupt),
+                };
+                // Retention writes the first step of an absent task as capable.
+                if retention_rules && record.target != RoutingTarget::Capable {
+                    return Err(RoutingStateError::Corrupt);
+                }
+                data.insert_task(task_ref.clone(), task);
             }
-            validate_record(
-                &record,
-                history.last().map(|prior| prior.state_digest.as_str()),
-            )?;
-            history.push(record);
+            let task = data
+                .tasks
+                .get_mut(&task_ref)
+                .expect("the task was inserted");
+            accept_recovered_record(task, record)?;
+            if limits.retention.compacts() {
+                task.retain_recent_window();
+            }
+            touch(&mut data, &task_ref, now);
         }
         data.segments.push(SegmentState {
             index: *index,
@@ -916,7 +1469,58 @@ fn recover(
     if metadata.is_some_and(|metadata| !validate_metadata(&metadata, &data.segments)) {
         return Err(RoutingStateError::Corrupt);
     }
-    Ok(data)
+    Ok((data, schema))
+}
+
+/// A journal whose snapshot changes records a compaction rather than one appended frame.
+fn is_compaction_journal(journal: &MetadataCommitJournal) -> bool {
+    journal.pending.snapshot != journal.committed.snapshot
+}
+
+fn recover_compaction_journal(
+    root: &Path,
+    limits: RoutingStateLimits,
+    journal: &MetadataCommitJournal,
+    current: Option<&StateMetadata>,
+    salt: &[u8; 32],
+) -> Result<(), RoutingStateError> {
+    let Some(pending_snapshot) = journal.pending.snapshot else {
+        return Err(RoutingStateError::Corrupt);
+    };
+    if journal.phase == MetadataCommitPhase::Committed {
+        // The snapshot is committed. Finish the unlink of every obsolete file.
+        if current != Some(&journal.pending) {
+            return Err(RoutingStateError::Corrupt);
+        }
+        // The prior generation is the only other copy of this history. Keep it until the
+        // replacement snapshot is fully valid.
+        load_snapshot(
+            root,
+            limits,
+            pending_snapshot,
+            salt,
+            &mut StateData::default(),
+        )?;
+        for segment in &journal.committed.segments {
+            remove_obsolete(&segment_path(root, segment.index))?;
+        }
+        if let Some(old) = journal.committed.snapshot {
+            remove_obsolete(&snapshot_path(root, old.generation))?;
+        }
+    } else {
+        // Not committed: the prior snapshot and log are intact, so drop the new snapshot.
+        if current != Some(&journal.committed) && current != Some(&journal.pending) {
+            return Err(RoutingStateError::Corrupt);
+        }
+        remove_obsolete(&snapshot_path(root, pending_snapshot.generation))?;
+        sync_directory(root)?;
+        if current != Some(&journal.committed) {
+            write_metadata_value(root, &journal.committed, false)?;
+        }
+    }
+    sync_directory(root)?;
+    fs::remove_file(root.join(METADATA_COMMIT_JOURNAL)).map_err(|_| RoutingStateError::Io)?;
+    sync_directory(root)
 }
 
 fn recover_metadata_journal(
@@ -926,6 +1530,9 @@ fn recover_metadata_journal(
     salt: &[u8; 32],
 ) -> Result<(), RoutingStateError> {
     let current = load_metadata(root, limits, salt)?;
+    if is_compaction_journal(journal) {
+        return recover_compaction_journal(root, limits, journal, current.as_ref(), salt);
+    }
     if journal.phase == MetadataCommitPhase::Committed {
         if current.as_ref() != Some(&journal.pending) {
             return Err(RoutingStateError::Corrupt);
@@ -954,13 +1561,11 @@ fn recover_metadata_journal(
     match paths.get(committed.len()) {
         None if paths.len() == committed.len() => {}
         Some((index, path)) if paths.len() == committed.len() + 1 => {
-            let expected = match committed.last() {
-                Some(segment) => segment
-                    .index
-                    .checked_add(1)
-                    .ok_or(RoutingStateError::Corrupt)?,
-                None => 0,
-            };
+            let expected = next_segment_index(
+                committed.last().map(|segment| segment.index),
+                journal.committed.snapshot,
+            )
+            .ok_or(RoutingStateError::Corrupt)?;
             if *index != expected {
                 return Err(RoutingStateError::Corrupt);
             }
@@ -978,10 +1583,7 @@ fn recover_metadata_journal(
     sync_directory(root)
 }
 
-fn validate_record(
-    record: &StoredRecord,
-    prior_state: Option<&str>,
-) -> Result<(), RoutingStateError> {
+fn validate_record(record: &StoredRecord, prior_state: &str) -> Result<(), RoutingStateError> {
     if record.step_id == 0
         || record.task_ref.len() != "hmac-sha256:".len() + 64
         || !record.task_ref.starts_with("hmac-sha256:")
@@ -997,7 +1599,7 @@ fn validate_record(
         return Err(RoutingStateError::Corrupt);
     }
     let expected_state = state_digest(StateDigestInput {
-        prior_state: prior_state.unwrap_or("empty"),
+        prior_state,
         task_ref: &record.task_ref,
         step_id: record.step_id,
         route_digest: &record.route_digest,
@@ -1034,6 +1636,17 @@ fn valid_digest(value: &str) -> bool {
 }
 
 fn decode_segment(bytes: &[u8]) -> Result<(Vec<StoredRecord>, usize, bool), RoutingStateError> {
+    let (frames, committed, torn) = split_frames(bytes)?;
+    let records = frames
+        .into_iter()
+        .map(|payload| serde_json::from_slice(payload).map_err(|_| RoutingStateError::Corrupt))
+        .collect::<Result<Vec<StoredRecord>, _>>()?;
+    Ok((records, committed, torn))
+}
+
+/// Splits CRC-checked frames. Returns the payloads, the committed byte length, and whether a
+/// final frame is torn.
+fn split_frames(bytes: &[u8]) -> Result<(Vec<&[u8]>, usize, bool), RoutingStateError> {
     let mut records = Vec::new();
     let mut offset = 0usize;
     while offset < bytes.len() {
@@ -1059,9 +1672,7 @@ fn decode_segment(bytes: &[u8]) -> Result<(Vec<StoredRecord>, usize, bool), Rout
         if crc.finalize() != expected {
             return Err(RoutingStateError::Corrupt);
         }
-        let record: StoredRecord =
-            serde_json::from_slice(payload).map_err(|_| RoutingStateError::Corrupt)?;
-        records.push(record);
+        records.push(payload);
     }
     Ok((records, offset, false))
 }
@@ -1087,6 +1698,8 @@ fn segment_paths(root: &Path) -> Result<Vec<(u32, PathBuf)>, RoutingStateError> 
             || name == "metadata.json"
             || name == METADATA_COMMIT_JOURNAL
             || name == "salt"
+            || parse_snapshot_name(name).is_some()
+            || is_snapshot_temp(name)
             || is_metadata_temp(name)
             || is_journal_temp(name)
             || is_salt_temp(name)
@@ -1094,6 +1707,21 @@ fn segment_paths(root: &Path) -> Result<Vec<(u32, PathBuf)>, RoutingStateError> 
             validate_private_regular_file(&entry.path())?;
         } else {
             return Err(RoutingStateError::UnsafePath);
+        }
+    }
+    Ok(paths)
+}
+
+fn snapshot_paths(root: &Path) -> Result<Vec<(u64, PathBuf)>, RoutingStateError> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(root).map_err(|_| RoutingStateError::Io)? {
+        let entry = entry.map_err(|_| RoutingStateError::Io)?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or(RoutingStateError::UnsafePath)?;
+        if let Some(generation) = parse_snapshot_name(name) {
+            let path = entry.path();
+            validate_private_regular_file(&path)?;
+            paths.push((generation, path));
         }
     }
     Ok(paths)
@@ -1251,7 +1879,22 @@ fn load_metadata_commit_journal(
 /// this build must fail closed and say so distinctly, rather than repeat the older message and
 /// invite an operator to destroy durable history the newer build could still read.
 fn check_schema_direction(schema_version: u32) -> Result<(), RoutingStateError> {
+    if schema_version == ROUTING_STATE_RETENTION_SCHEMA_VERSION {
+        return Ok(());
+    }
     check_schema_direction_against(schema_version, ROUTING_STATE_SCHEMA_VERSION)
+}
+
+/// Schema 5 is readable only under `compact-lru-ttl`. The judgment runs before the salt is
+/// loaded, like the direction check.
+fn check_retention_mode(
+    schema_version: u32,
+    limits: RoutingStateLimits,
+) -> Result<(), RoutingStateError> {
+    if schema_version == ROUTING_STATE_RETENTION_SCHEMA_VERSION && !limits.retention.compacts() {
+        return Err(RoutingStateError::RetentionModeDowngrade);
+    }
+    Ok(())
 }
 
 /// Classifies the on-disk schema before the salt is ever loaded or minted, so that judgment does
@@ -1273,7 +1916,8 @@ fn check_schema_direction_before_salt(
         let bytes = read_private_bounded(&metadata_path, max_metadata_bytes(limits))?;
         let probe: MetadataSchemaProbe =
             serde_json::from_slice(&bytes).map_err(|_| RoutingStateError::Corrupt)?;
-        return check_schema_direction(probe.schema_version);
+        check_schema_direction(probe.schema_version)?;
+        return check_retention_mode(probe.schema_version, limits);
     }
     let journal_path = root.join(METADATA_COMMIT_JOURNAL);
     if journal_path.exists() {
@@ -1284,7 +1928,9 @@ fn check_schema_direction_before_salt(
         let probe: JournalMetadataSchemaProbe =
             serde_json::from_slice(&bytes).map_err(|_| RoutingStateError::Corrupt)?;
         check_schema_direction(probe.committed.schema_version)?;
-        return check_schema_direction(probe.pending.schema_version);
+        check_schema_direction(probe.pending.schema_version)?;
+        check_retention_mode(probe.committed.schema_version, limits)?;
+        return check_retention_mode(probe.pending.schema_version, limits);
     }
     Ok(())
 }
@@ -1325,7 +1971,8 @@ fn check_schema_direction_against(
 fn max_metadata_bytes(limits: RoutingStateLimits) -> u64 {
     // Every segment entry has a fixed JSON schema and bounded decimal u32/u64 fields. The
     // generous constant leaves room for field names and whitespace without scaling with input.
-    256 + u64::from(limits.max_segments) * 96
+    // The optional snapshot reference adds one more fixed-shape object.
+    512 + u64::from(limits.max_segments) * 96
 }
 
 fn max_journal_bytes(limits: RoutingStateLimits) -> u64 {
@@ -1354,15 +2001,38 @@ fn read_private_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, RoutingSta
 }
 
 fn metadata_shape_is_valid(metadata: &StateMetadata) -> bool {
-    !metadata
-        .segments
-        .windows(2)
-        .any(|window| window[0].index >= window[1].index)
+    let snapshot_is_valid = match metadata.snapshot {
+        None => true,
+        Some(snapshot) => {
+            metadata.schema_version == ROUTING_STATE_RETENTION_SCHEMA_VERSION
+                && snapshot.generation > 0
+                && snapshot.bytes > 0
+                && metadata
+                    .segments
+                    .first()
+                    .is_none_or(|segment| segment.index == snapshot.next_segment)
+        }
+    };
+    snapshot_is_valid
+        && !metadata
+            .segments
+            .windows(2)
+            .any(|window| window[0].index >= window[1].index)
         && metadata.active_segment == metadata.segments.last().map(|segment| segment.index)
 }
 
 fn metadata_commit_is_coherent(committed: &StateMetadata, pending: &StateMetadata) -> bool {
     if committed.salt_digest != pending.salt_digest {
+        return false;
+    }
+    if committed.snapshot != pending.snapshot {
+        // A compaction keeps the schema. The conversion of a schema-4 log is the one exception.
+        let converts = committed.schema_version == ROUTING_STATE_SCHEMA_VERSION
+            && committed.snapshot.is_none();
+        return (committed.schema_version == pending.schema_version || converts)
+            && compaction_is_coherent(committed, pending);
+    }
+    if committed.schema_version != pending.schema_version {
         return false;
     }
     let committed_segments = &committed.segments;
@@ -1383,16 +2053,34 @@ fn metadata_commit_is_coherent(committed: &StateMetadata, pending: &StateMetadat
     {
         return false;
     }
-    let expected_index = match committed_segments.last() {
-        Some(segment) => match segment.index.checked_add(1) {
-            Some(index) => index,
-            None => return false,
-        },
-        None => 0,
+    let Some(expected_index) = next_segment_index(
+        committed_segments.last().map(|segment| segment.index),
+        committed.snapshot,
+    ) else {
+        return false;
     };
     pending_segments
         .last()
         .is_some_and(|segment| segment.index == expected_index && segment.bytes > 0)
+}
+
+/// A compaction replaces the whole log with the next snapshot generation.
+fn compaction_is_coherent(committed: &StateMetadata, pending: &StateMetadata) -> bool {
+    let Some(snapshot) = pending.snapshot else {
+        return false;
+    };
+    let expected_generation = match committed.snapshot {
+        Some(prior) => prior.generation.checked_add(1),
+        None => Some(1),
+    };
+    pending.schema_version == ROUTING_STATE_RETENTION_SCHEMA_VERSION
+        && pending.segments.is_empty()
+        && Some(snapshot.generation) == expected_generation
+        && Some(snapshot.next_segment)
+            == next_segment_index(
+                committed.segments.last().map(|segment| segment.index),
+                committed.snapshot,
+            )
 }
 
 fn validate_metadata(metadata: &StateMetadata, segments: &[SegmentState]) -> bool {
@@ -1406,17 +2094,14 @@ fn validate_metadata(metadata: &StateMetadata, segments: &[SegmentState]) -> boo
             })
 }
 
-fn write_metadata(
-    root: &Path,
+fn metadata_for(
+    limits: RoutingStateLimits,
     segments: &[SegmentState],
+    snapshot: Option<SnapshotRef>,
     salt: &[u8; 32],
-) -> Result<(), RoutingStateError> {
-    write_metadata_value(root, &metadata_from_segments(segments, salt), false)
-}
-
-fn metadata_from_segments(segments: &[SegmentState], salt: &[u8; 32]) -> StateMetadata {
+) -> StateMetadata {
     StateMetadata {
-        schema_version: ROUTING_STATE_SCHEMA_VERSION,
+        schema_version: limits.retention.schema_version(),
         segments: segments
             .iter()
             .map(|segment| MetadataSegment {
@@ -1426,7 +2111,223 @@ fn metadata_from_segments(segments: &[SegmentState], salt: &[u8; 32]) -> StateMe
             .collect(),
         active_segment: segments.last().map(|segment| segment.index),
         salt_digest: salt_fingerprint(salt),
+        snapshot,
     }
+}
+
+fn snapshot_path(root: &Path, generation: u64) -> PathBuf {
+    root.join(format!("snapshot-{generation:020}.bwl"))
+}
+
+fn snapshot_temp_path(root: &Path, generation: u64) -> PathBuf {
+    root.join(format!("snapshot-{generation:020}.bwl.tmp"))
+}
+
+fn parse_snapshot_name(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("snapshot-")?.strip_suffix(".bwl")?;
+    (digits.len() == 20 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| digits.parse().ok())?
+}
+
+fn is_snapshot_temp(name: &str) -> bool {
+    name.strip_suffix(".tmp")
+        .and_then(parse_snapshot_name)
+        .is_some()
+}
+
+fn encode_frame(bytes: &mut Vec<u8>, payload: &[u8]) -> Result<(), RoutingStateError> {
+    let length = u32::try_from(payload.len()).map_err(|_| RoutingStateError::Invalid)?;
+    let mut crc = Hasher::new();
+    crc.update(payload);
+    bytes.extend_from_slice(&length.to_be_bytes());
+    bytes.extend_from_slice(&crc.finalize().to_be_bytes());
+    bytes.extend_from_slice(payload);
+    Ok(())
+}
+
+/// A header frame, then one frame per task in least-recently-used order.
+fn encode_snapshot(
+    generation: u64,
+    salt: &[u8; 32],
+    tasks: &[(String, TaskState)],
+) -> Result<Vec<u8>, RoutingStateError> {
+    let header = SnapshotHeader {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        generation,
+        salt_digest: salt_fingerprint(salt),
+        tasks: tasks.len() as u64,
+    };
+    let mut bytes = Vec::new();
+    encode_frame(
+        &mut bytes,
+        &serde_json::to_vec(&header).map_err(|_| RoutingStateError::Invalid)?,
+    )?;
+    for (task_ref, task) in tasks {
+        let entry = SnapshotTask {
+            task_ref: task_ref.clone(),
+            base_step: task.base_step,
+            base_state: task.base_state.clone(),
+            pruned: task.pruned,
+            last_seen_unix_ms: task.last_seen_unix_ms,
+            records: task.records.clone(),
+        };
+        encode_frame(
+            &mut bytes,
+            &serde_json::to_vec(&entry).map_err(|_| RoutingStateError::Invalid)?,
+        )?;
+    }
+    Ok(bytes)
+}
+
+/// `snapshot-<gen>.bwl.tmp`, then `fsync`, then an atomic rename and a directory `fsync`.
+fn write_snapshot(root: &Path, generation: u64, bytes: &[u8]) -> Result<(), RoutingStateError> {
+    let temporary = snapshot_temp_path(root, generation);
+    let destination = snapshot_path(root, generation);
+    if fs::symlink_metadata(&destination).is_ok() {
+        return Err(RoutingStateError::Corrupt);
+    }
+    let mut file = open_private_file(&temporary, true, true)?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| RoutingStateError::Io)?;
+    fail_metadata_at(MetadataFailurePoint::BeforeSnapshotRename)?;
+    fs::rename(&temporary, &destination).map_err(|_| RoutingStateError::Io)?;
+    sync_directory(root)
+}
+
+/// Unlinks a file that a committed transition made obsolete. An absent file was already removed
+/// by an earlier attempt.
+fn remove_obsolete(path: &Path) -> Result<(), RoutingStateError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            validate_private_regular_file(path)?;
+            fs::remove_file(path).map_err(|_| RoutingStateError::Io)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(RoutingStateError::Io),
+    }
+}
+
+fn max_snapshot_bytes(limits: RoutingStateLimits) -> u64 {
+    // Every task frame holds at most `MAX_RECENT_WINDOW` records, and every record frame fits
+    // one segment. The bound is loose; it only stops a hostile size before allocation.
+    (limits.max_active_tasks as u64)
+        .saturating_mul(MAX_RECENT_WINDOW as u64 + 1)
+        .saturating_mul(limits.segment_bytes)
+        .saturating_add(4096)
+}
+
+fn load_snapshot(
+    root: &Path,
+    limits: RoutingStateLimits,
+    snapshot: SnapshotRef,
+    salt: &[u8; 32],
+    data: &mut StateData,
+) -> Result<(), RoutingStateError> {
+    if snapshot.bytes == 0 || snapshot.bytes > max_snapshot_bytes(limits) {
+        return Err(RoutingStateError::Corrupt);
+    }
+    let bytes = read_private_bounded(&snapshot_path(root, snapshot.generation), snapshot.bytes)?;
+    let mut crc = Hasher::new();
+    crc.update(&bytes);
+    if bytes.len() as u64 != snapshot.bytes || crc.finalize() != snapshot.crc32 {
+        return Err(RoutingStateError::Corrupt);
+    }
+    let (frames, _, torn) = split_frames(&bytes)?;
+    let Some((header, entries)) = frames.split_first() else {
+        return Err(RoutingStateError::Corrupt);
+    };
+    if torn {
+        return Err(RoutingStateError::Corrupt);
+    }
+    let header: SnapshotHeader =
+        serde_json::from_slice(header).map_err(|_| RoutingStateError::Corrupt)?;
+    if header.schema_version != SNAPSHOT_SCHEMA_VERSION
+        || header.generation != snapshot.generation
+        || header.tasks != entries.len() as u64
+        || entries.len() > limits.max_active_tasks
+    {
+        return Err(RoutingStateError::Corrupt);
+    }
+    if header.salt_digest != salt_fingerprint(salt) {
+        return Err(RoutingStateError::SaltFingerprintMismatch);
+    }
+    for entry in entries {
+        let entry: SnapshotTask =
+            serde_json::from_slice(entry).map_err(|_| RoutingStateError::Corrupt)?;
+        let task = validate_snapshot_task(entry.clone())?;
+        let seq = data.next_seq;
+        data.next_seq += 1;
+        let task = TaskState {
+            last_seen_unix_ms: entry.last_seen_unix_ms,
+            last_seen_seq: seq,
+            ..task
+        };
+        if !data.insert_task(entry.task_ref, task) {
+            return Err(RoutingStateError::Corrupt);
+        }
+    }
+    data.snapshot = Some(snapshot);
+    Ok(())
+}
+
+fn validate_snapshot_task(entry: SnapshotTask) -> Result<TaskState, RoutingStateError> {
+    let fresh = entry.pruned == PrunedRoutingHistory::default();
+    let base_is_coherent = match entry.base_state.as_str() {
+        EMPTY_STATE => entry.base_step == 0 && fresh,
+        RESUMED_STATE => entry.base_step > 0 && fresh,
+        digest => {
+            valid_digest(digest)
+                && entry.base_step > 0
+                && entry.pruned.validate()
+                && entry.pruned.last_target.is_some()
+                && entry.pruned.switches <= entry.base_step
+                && entry
+                    .pruned
+                    .steps_since_efficient
+                    .is_none_or(|steps| steps < entry.base_step)
+        }
+    };
+    if !base_is_coherent
+        || entry.records.is_empty()
+        || entry.records.len() > MAX_RECENT_WINDOW
+        || entry.records[0].task_ref != entry.task_ref
+    {
+        return Err(RoutingStateError::Corrupt);
+    }
+    let mut task = TaskState {
+        pruned: entry.pruned,
+        ..TaskState::new(entry.base_step, &entry.base_state)
+    };
+    for record in entry.records {
+        accept_recovered_record(&mut task, record)?;
+    }
+    Ok(task)
+}
+
+/// Appends a recovered record after checking its step, its state chain, and its target.
+fn accept_recovered_record(
+    task: &mut TaskState,
+    record: StoredRecord,
+) -> Result<(), RoutingStateError> {
+    if task.next_step() != Some(record.step_id)
+        || task
+            .records
+            .first()
+            .is_some_and(|first| first.task_ref != record.task_ref)
+    {
+        return Err(RoutingStateError::Corrupt);
+    }
+    // A resumed step starts without history and never selects efficient.
+    if task.records.is_empty()
+        && task.base_state == RESUMED_STATE
+        && record.target != RoutingTarget::Capable
+    {
+        return Err(RoutingStateError::Corrupt);
+    }
+    validate_record(&record, task.last_state())?;
+    task.records.push(record);
+    Ok(())
 }
 
 fn write_metadata_commit_journal(
@@ -1554,10 +2455,10 @@ fn state_history_exists(root: &Path) -> Result<bool, RoutingStateError> {
     for entry in fs::read_dir(root).map_err(|_| RoutingStateError::Io)? {
         let entry = entry.map_err(|_| RoutingStateError::Io)?;
         let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|name| parse_segment_name(name).is_some())
-        {
+        // A compacted store can hold its whole history in a snapshot and no segment file.
+        if name.to_str().is_some_and(|name| {
+            parse_segment_name(name).is_some() || parse_snapshot_name(name).is_some()
+        }) {
             return Ok(true);
         }
     }
@@ -1688,7 +2589,11 @@ fn cleanup_orphan_temps(root: &Path) -> Result<(), RoutingStateError> {
         let entry = entry.map_err(|_| RoutingStateError::Io)?;
         let name = entry.file_name();
         let name = name.to_str().ok_or(RoutingStateError::UnsafePath)?;
-        if journal_temp_id(name).is_some() || is_salt_temp(name) || is_metadata_temp(name) {
+        if journal_temp_id(name).is_some()
+            || is_salt_temp(name)
+            || is_metadata_temp(name)
+            || is_snapshot_temp(name)
+        {
             let path = entry.path();
             validate_private_regular_file(&path)?;
             fs::remove_file(path).map_err(|_| RoutingStateError::Io)?;
@@ -1973,7 +2878,7 @@ mod tests {
         assert_eq!(replayed.state_digest, within.state_digest);
         // Staying on a candidate that served step 1 in this activation is not a switch, so it
         // needs no context size.
-        reopened.record_candidate_dispatch(&within.task_ref, 1);
+        reopened.record_candidate_dispatch(&replayed);
         let stay = decide_context(
             &reopened,
             "within",
@@ -2049,14 +2954,14 @@ mod tests {
             ),
             ..sealed
         };
-        assert_eq!(validate_record(&sealed, None), Ok(()));
+        assert_eq!(validate_record(&sealed, EMPTY_STATE), Ok(()));
         for tampered in [None, Some(999), Some(1_001)] {
             let changed = StoredRecord {
                 context_tokens: tampered,
                 ..sealed.clone()
             };
             assert_eq!(
-                validate_record(&changed, None),
+                validate_record(&changed, EMPTY_STATE),
                 Err(RoutingStateError::Corrupt),
                 "{tampered:?}"
             );
@@ -2163,15 +3068,30 @@ mod tests {
             );
         }
         // A capable step, an unknown task, and an unaccepted step record nothing.
-        store.record_candidate_dispatch(&cold.task_ref, 2);
-        store.record_candidate_dispatch(&cold.task_ref, 0);
-        store.record_candidate_dispatch(&cold.task_ref, 99);
-        store.record_candidate_dispatch("hmac-sha256:unknown", 1);
+        let capable = decide_context(&store, "cold", 2, &profile, &write, None).unwrap();
+        assert!(capable.replayed);
+        store.record_candidate_dispatch(&capable);
+        for (step_id, task_ref) in [
+            (0, cold.task_ref.clone()),
+            (99, cold.task_ref.clone()),
+            (1, "hmac-sha256:unknown".to_string()),
+        ] {
+            store.record_candidate_dispatch(&RoutingStoredDecision {
+                step_id,
+                task_ref,
+                ..cold.clone()
+            });
+        }
+        // A digest that differs from the accepted step records nothing either.
+        store.record_candidate_dispatch(&RoutingStoredDecision {
+            decision_digest: capable.decision_digest.clone(),
+            ..cold.clone()
+        });
         assert!(store.data.lock().unwrap().candidate_dispatched.is_empty());
 
         // A confirmed dispatch of the last step lets the task stay without a context size.
         let warm = decide_context(&store, "warm", 1, &profile, &write, Some(10)).unwrap();
-        store.record_candidate_dispatch(&warm.task_ref, 1);
+        store.record_candidate_dispatch(&warm);
         assert_eq!(
             pair(decide_context(&store, "warm", 2, &profile, &write, None).unwrap()),
             stay
@@ -2184,7 +3104,7 @@ mod tests {
 
         // A restart never assumes a warm candidate cache.
         let restart = decide_context(&store, "restart", 1, &profile, &write, Some(10)).unwrap();
-        store.record_candidate_dispatch(&restart.task_ref, 1);
+        store.record_candidate_dispatch(&restart);
         drop(store);
         let reopened = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
         assert_eq!(
@@ -2276,6 +3196,7 @@ mod tests {
             // This makes the schema-derived bound larger than one filesystem block, so
             // set_len creates a detectable sparse hole while still staying within the bound.
             max_segments: 128,
+            ..RoutingStateLimits::default()
         };
         let store = RoutingStateStore::open(dir.path(), limits).unwrap();
         store
@@ -2326,6 +3247,7 @@ mod tests {
             max_active_tasks: 8,
             segment_bytes: 640,
             max_segments: 3,
+            ..RoutingStateLimits::default()
         };
         let store = RoutingStateStore::open(dir.path(), limits).unwrap();
         store
@@ -2354,6 +3276,7 @@ mod tests {
             max_active_tasks: 8,
             segment_bytes: 640,
             max_segments: 1,
+            ..RoutingStateLimits::default()
         };
         let store = RoutingStateStore::open(dir.path(), limits).unwrap();
         store
@@ -2388,6 +3311,7 @@ mod tests {
             // This makes the schema-derived bound larger than one filesystem block, so
             // set_len creates a detectable sparse hole while still staying within the bound.
             max_segments: 128,
+            ..RoutingStateLimits::default()
         };
         for (name, maximum) in [
             ("metadata.json", max_metadata_bytes(limits)),
@@ -2525,6 +3449,7 @@ mod tests {
                     max_active_tasks: 8,
                     segment_bytes: 640,
                     max_segments: 3,
+                    ..RoutingStateLimits::default()
                 },
                 point,
             );
@@ -2548,6 +3473,7 @@ mod tests {
                     max_active_tasks: 8,
                     segment_bytes: 640,
                     max_segments: 3,
+                    ..RoutingStateLimits::default()
                 },
                 point,
             );
@@ -2628,6 +3554,7 @@ mod tests {
                     max_active_tasks: 8,
                     segment_bytes: 640,
                     max_segments: 3,
+                    ..RoutingStateLimits::default()
                 },
                 point,
             );
@@ -3107,7 +4034,8 @@ mod tests {
         let path = dir.path().join("routing-state").join("metadata.json");
         let mut newer: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        newer["schema_version"] = serde_json::Value::from(ROUTING_STATE_SCHEMA_VERSION + 1);
+        newer["schema_version"] =
+            serde_json::Value::from(ROUTING_STATE_RETENTION_SCHEMA_VERSION + 1);
         // A future release bumping the version *because* it added a field is exactly the case
         // where `deny_unknown_fields` must not turn this into `Corrupt` before the direction
         // check ever runs — that would tell an operator rolling back that the directory is safe
@@ -3123,14 +4051,17 @@ mod tests {
 
     #[test]
     fn the_salt_fingerprint_matches_a_known_hmac_sha256_vector() {
-        // Verified independently against a reference HMAC-SHA256 implementation. Pins the
-        // composed `salt_fingerprint` output (domain string and `hmac-sha256:` prefix included),
-        // independent of whether the underlying HMAC is this crate's own or shared with
-        // `bowline_core::routing`.
-        assert_eq!(
-            salt_fingerprint(&[7u8; 32]),
-            "hmac-sha256:bbaa95d62ccdec816a5050577395feb0f716862f1bead5b3904bf7be9821fae2"
+        let salt = generate_salt().unwrap();
+        let other = generate_salt().unwrap();
+        let mac = bowline_core::routing::hmac_sha256(&salt, b"bowline.routing.salt.v1");
+        let expected = format!(
+            "hmac-sha256:{}",
+            mac.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
         );
+        assert_eq!(salt_fingerprint(&salt), expected);
+        assert_ne!(salt_fingerprint(&salt), salt_fingerprint(&other));
     }
 
     #[test]
@@ -3237,7 +4168,8 @@ mod tests {
         let base: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
 
         let mut newer = base.clone();
-        newer["schema_version"] = serde_json::Value::from(ROUTING_STATE_SCHEMA_VERSION + 1);
+        newer["schema_version"] =
+            serde_json::Value::from(ROUTING_STATE_RETENTION_SCHEMA_VERSION + 1);
         fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
         let newer_result = RoutingStateStore::open(dir.path(), RoutingStateLimits::default());
 
@@ -3365,6 +4297,7 @@ mod tests {
             max_active_tasks: 8,
             segment_bytes: 640,
             max_segments: 1,
+            ..RoutingStateLimits::default()
         };
         let store = RoutingStateStore::open(dir.path(), limits).unwrap();
         store
@@ -3398,6 +4331,7 @@ mod tests {
             max_active_tasks: 2,
             segment_bytes: 1 << 20,
             max_segments: 16,
+            ..RoutingStateLimits::default()
         };
         let store = RoutingStateStore::open(dir.path(), limits).unwrap();
         store
@@ -3459,6 +4393,7 @@ mod tests {
             max_active_tasks: 8,
             segment_bytes: 640,
             max_segments: 1,
+            ..RoutingStateLimits::default()
         };
         let store = RoutingStateStore::open(dir.path(), limits).unwrap();
         assert!(store.health().ready, "a fresh store is ready");
@@ -3496,6 +4431,7 @@ mod tests {
             max_active_tasks: 1,
             segment_bytes: 1 << 20,
             max_segments: 16,
+            ..RoutingStateLimits::default()
         };
         let store = RoutingStateStore::open(dir.path(), limits).unwrap();
         store
@@ -3545,6 +4481,7 @@ mod tests {
             // decision forces a new segment rather than sharing one with the record before it.
             segment_bytes: 640,
             max_segments: 3,
+            ..RoutingStateLimits::default()
         };
         let store = RoutingStateStore::open(dir.path(), limits).unwrap();
         store
@@ -3669,5 +4606,1077 @@ mod tests {
             RoutingStateStore::open(symlink_root.path(), RoutingStateLimits::default()),
             Err(RoutingStateError::UnsafePath)
         ));
+    }
+
+    fn compact_limits(
+        max_active_tasks: usize,
+        segment_bytes: u64,
+        max_segments: u32,
+    ) -> RoutingStateLimits {
+        RoutingStateLimits {
+            max_active_tasks,
+            segment_bytes,
+            max_segments,
+            retention: RoutingRetention::CompactLruTtl {
+                idle_task_ttl_ms: 86_400_000,
+                compact_at_segment_ratio_ppm: 750_000,
+            },
+        }
+    }
+
+    /// A write step selects efficient at once, so a spurious promotion is visible.
+    fn eager_profile() -> StageRoutingProfile {
+        StageRoutingProfile {
+            recent_window: 1,
+            error_threshold: 1,
+            exploration_threshold: 1,
+            progress_threshold: 1,
+            ..profile()
+        }
+    }
+
+    fn decide_write(
+        store: &RoutingStateStore,
+        task: &str,
+        step: u64,
+    ) -> Result<RoutingStoredDecision, RoutingStateError> {
+        store.decide(
+            task,
+            step,
+            "sha256:route",
+            &eager_profile(),
+            vec![RoutingSignal::Write],
+        )
+    }
+
+    fn alternating_signals(step: u64) -> Vec<RoutingSignal> {
+        if step.is_multiple_of(2) {
+            vec![RoutingSignal::ToolError]
+        } else {
+            vec![RoutingSignal::Write]
+        }
+    }
+
+    fn state_files(root: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(root.join("routing-state"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    fn state_bytes(root: &Path) -> u64 {
+        fs::read_dir(root.join("routing-state"))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum()
+    }
+
+    fn read_metadata(root: &Path) -> StateMetadata {
+        serde_json::from_slice(&fs::read(root.join("routing-state").join("metadata.json")).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn refuse_at_capacity_keeps_the_schema_four_metadata_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        decide_write(&store, "task", 1).unwrap();
+        let bytes = fs::read(dir.path().join("routing-state").join("metadata.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["schema_version"], 4);
+        assert!(value.get("snapshot").is_none());
+        // Without retention an unknown task past step 1 still conflicts.
+        assert_eq!(
+            decide_write(&store, "unknown", 2),
+            Err(RoutingStateError::StepConflict)
+        );
+        let health = store.health();
+        assert_eq!(
+            (
+                health.evicted_tasks_total,
+                health.compactions_completed_total,
+                health.compactions_failed_total
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn sustained_load_past_ten_times_the_task_cap_and_five_times_the_segment_cap_stays_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(8, 4096, 3);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        let total_tasks = 10 * limits.max_active_tasks + 1;
+        let steps_per_task = 4u64;
+        let mut in_flight = std::collections::VecDeque::new();
+        let mut started = 0usize;
+        let mut decisions = BTreeMap::new();
+        let mut max_bytes = 0u64;
+        while started < total_tasks || !in_flight.is_empty() {
+            while in_flight.len() < 4 && started < total_tasks {
+                in_flight.push_back((format!("task-{started}"), 1u64));
+                started += 1;
+            }
+            let (task, step) = in_flight.pop_front().unwrap();
+            let decision = store
+                .decide(
+                    &task,
+                    step,
+                    "sha256:route",
+                    &profile(),
+                    alternating_signals(step),
+                )
+                .unwrap_or_else(|error| panic!("{task} step {step} lost: {error}"));
+            assert!(!decision.replayed);
+            // No in-flight task ever loses an accepted decision.
+            for prior in 1..=step {
+                let replay = store
+                    .decide(
+                        &task,
+                        prior,
+                        "sha256:route",
+                        &profile(),
+                        alternating_signals(prior),
+                    )
+                    .unwrap();
+                assert!(replay.replayed, "{task} step {prior}");
+            }
+            decisions.insert((task.clone(), step), decision.decision_digest);
+            let health = store.health();
+            assert!(health.ready, "{health:?}");
+            assert!(health.segments <= limits.max_segments as usize);
+            assert!(health.active_tasks <= limits.max_active_tasks);
+            max_bytes = max_bytes.max(state_bytes(dir.path()));
+            if step < steps_per_task {
+                in_flight.push_back((task, step + 1));
+            }
+        }
+        let health = store.health();
+        assert!(
+            store.next_segment_for_test() >= 5 * limits.max_segments,
+            "the load must cycle through at least five times the segment budget"
+        );
+        assert!(health.evicted_tasks_total >= (total_tasks - limits.max_active_tasks) as u64);
+        assert!(health.compactions_completed_total > 0);
+        assert_eq!(health.compactions_failed_total, 0);
+        // Disk use stays bounded by the log budget plus one bounded snapshot.
+        assert!(max_bytes < 4 * 4096 + 16 * 1024, "disk use {max_bytes}");
+        drop(store);
+
+        // A surviving task recovers its accepted decisions exactly.
+        let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+        assert!(reopened.health().ready);
+        let survivor = format!("task-{}", total_tasks - 1);
+        for step in 1..=steps_per_task {
+            let replay = reopened
+                .decide(
+                    &survivor,
+                    step,
+                    "sha256:route",
+                    &profile(),
+                    alternating_signals(step),
+                )
+                .unwrap();
+            assert!(replay.replayed);
+            assert_eq!(
+                Some(&replay.decision_digest),
+                decisions.get(&(survivor.clone(), step))
+            );
+        }
+    }
+
+    #[test]
+    fn an_evicted_task_returning_later_starts_fresh_and_never_selects_efficient() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 64 * 1024, 4);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        // Under retention an absent task starts capable, step 1 included.
+        let first = decide_write(&store, "evicted", 1).unwrap();
+        assert_eq!(
+            (first.target, first.reason),
+            (RoutingTarget::Capable, RoutingReason::DefaultCapable)
+        );
+        let second = decide_write(&store, "evicted", 2).unwrap();
+        assert_eq!(second.target, RoutingTarget::Efficient);
+        for task in ["b", "c", "d", "e"] {
+            decide_write(&store, task, 1).unwrap();
+        }
+        // The fifth task compacted the store to three tasks and then joined it.
+        let health = store.health();
+        assert_eq!(health.evicted_tasks_total, 1);
+        assert_eq!(health.compactions_completed_total, 1);
+        assert_eq!(health.active_tasks, 4);
+        assert!(health.ready);
+
+        // The stale retry of an evicted step starts fresh and keeps capable.
+        let resumed = decide_write(&store, "evicted", 2).unwrap();
+        assert!(!resumed.replayed);
+        assert_ne!(resumed.decision_digest, second.decision_digest);
+        assert_eq!(
+            (resumed.target, resumed.reason),
+            (RoutingTarget::Capable, RoutingReason::DefaultCapable)
+        );
+        // After the fresh start the task progresses normally.
+        assert_eq!(
+            decide_write(&store, "evicted", 3).unwrap().target,
+            RoutingTarget::Efficient
+        );
+        drop(store);
+
+        // The resumed step survives recovery from the log.
+        let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+        let replay = decide_write(&reopened, "evicted", 2).unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.reason, RoutingReason::DefaultCapable);
+        assert_eq!(
+            decide_write(&reopened, "evicted", 1),
+            Err(RoutingStateError::StepConflict)
+        );
+        // An unknown task that resumes under any signal never selects efficient.
+        for (task, signals) in [
+            ("fresh-write", vec![RoutingSignal::Write]),
+            (
+                "fresh-pass",
+                vec![RoutingSignal::TestPassed, RoutingSignal::Write],
+            ),
+            ("fresh-critical", vec![RoutingSignal::CriticalError]),
+        ] {
+            let decision = reopened
+                .decide(task, 7, "sha256:route", &eager_profile(), signals)
+                .unwrap();
+            assert_eq!(decision.target, RoutingTarget::Capable, "{task}");
+        }
+    }
+
+    #[test]
+    fn a_resealed_efficient_resumed_record_is_corrupt_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 64 * 1024, 4);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        decide_write(&store, "resumed", 5).unwrap();
+        drop(store);
+        // Re-seal the frame with an efficient target, matching digests, CRC, and metadata.
+        let root = dir.path().join("routing-state");
+        let segment = segment_path(&root, 0);
+        let mut stored = decode_segment(&fs::read(&segment).unwrap())
+            .unwrap()
+            .0
+            .remove(0);
+        {
+            stored.target = RoutingTarget::Efficient;
+            stored.reason = RoutingReason::RecentProgress;
+            stored.state_digest = state_digest(StateDigestInput {
+                prior_state: RESUMED_STATE,
+                task_ref: &stored.task_ref,
+                step_id: stored.step_id,
+                route_digest: &stored.route_digest,
+                profile_digest: &stored.profile_digest,
+                signals: &stored.signals,
+                target: stored.target,
+                reason: stored.reason,
+                source: stored.source,
+                context_tokens: stored.context_tokens,
+            });
+            stored.decision_digest = digest(
+                b"bowline.routing.decision.v1",
+                &(
+                    &stored.task_ref,
+                    stored.step_id,
+                    &stored.route_digest,
+                    &stored.profile_digest,
+                    stored.target,
+                    stored.reason,
+                    stored.source,
+                    &stored.state_digest,
+                ),
+            );
+        }
+        let mut frame = Vec::new();
+        encode_frame(&mut frame, &serde_json::to_vec(&stored).unwrap()).unwrap();
+        fs::write(&segment, &frame).unwrap();
+        let mut metadata = read_metadata(dir.path());
+        metadata.segments[0].bytes = frame.len() as u64;
+        fs::write(
+            root.join("metadata.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            RoutingStateStore::open(dir.path(), limits),
+            Err(RoutingStateError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn idle_tasks_past_the_ttl_are_evicted_before_recent_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = RoutingStateLimits {
+            retention: RoutingRetention::CompactLruTtl {
+                idle_task_ttl_ms: 1_000,
+                compact_at_segment_ratio_ppm: 750_000,
+            },
+            ..compact_limits(4, 64 * 1024, 4)
+        };
+        set_test_now_unix_ms(10_000);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        decide_write(&store, "idle-a", 1).unwrap();
+        decide_write(&store, "idle-b", 1).unwrap();
+        set_test_now_unix_ms(20_000);
+        decide_write(&store, "recent-c", 1).unwrap();
+        decide_write(&store, "recent-d", 1).unwrap();
+        // The fifth task triggers compaction. LRU alone removes one task; the TTL removes both
+        // idle tasks.
+        decide_write(&store, "new-e", 1).unwrap();
+        assert_eq!(store.health().evicted_tasks_total, 2);
+        assert_eq!(store.active_tasks(), 3);
+        assert!(decide_write(&store, "recent-c", 1).unwrap().replayed);
+        assert_eq!(
+            decide_write(&store, "idle-a", 2).unwrap().reason,
+            RoutingReason::DefaultCapable
+        );
+        drop(store);
+        // The snapshot keeps the last-seen time of `recent-c` and `recent-d`, so the TTL still
+        // applies after a restart. Tasks recovered from the log count as seen at recovery.
+        set_test_now_unix_ms(21_500);
+        let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+        assert_eq!(reopened.active_tasks(), 4);
+        reopened.compact_for_test().unwrap();
+        assert_eq!(reopened.health().evicted_tasks_total, 2);
+        assert_eq!(
+            decide_write(&reopened, "recent-d", 2).unwrap().reason,
+            RoutingReason::DefaultCapable
+        );
+        assert!(decide_write(&reopened, "new-e", 1).unwrap().replayed);
+        assert!(decide_write(&reopened, "idle-a", 2).unwrap().replayed);
+    }
+
+    #[test]
+    fn compaction_keeps_the_recent_window_and_the_switch_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 1_048_576, 4);
+        let guarded = guarded_profile(1, 1, None);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        let first =
+            decide_context(&store, "task", 1, &guarded, &[RoutingSignal::Write], None).unwrap();
+        assert_eq!(first.target, RoutingTarget::Capable);
+        let switch =
+            decide_context(&store, "task", 2, &guarded, &[RoutingSignal::Write], None).unwrap();
+        assert_eq!(switch.target, RoutingTarget::Efficient);
+        let total = MAX_RECENT_WINDOW as u64 + 20;
+        for step in 3..=total {
+            decide_context(
+                &store,
+                "task",
+                step,
+                &guarded,
+                &[RoutingSignal::ToolError],
+                None,
+            )
+            .unwrap();
+        }
+        store.compact_for_test().unwrap();
+        {
+            let data = store.data.lock().unwrap();
+            let task = data.tasks.values().next().unwrap();
+            assert_eq!(task.records.len(), MAX_RECENT_WINDOW);
+            assert_eq!(task.base_step, total - MAX_RECENT_WINDOW as u64);
+            assert_eq!(task.pruned.switches, 1);
+            assert!(data.segments.is_empty());
+        }
+        // The step that retention removed conflicts; a retained step replays.
+        assert_eq!(
+            decide_context(&store, "task", 1, &guarded, &[RoutingSignal::Write], None),
+            Err(RoutingStateError::StepConflict)
+        );
+        assert!(
+            decide_context(
+                &store,
+                "task",
+                total,
+                &guarded,
+                &[RoutingSignal::ToolError],
+                None
+            )
+            .unwrap()
+            .replayed
+        );
+        // The switch spent in a removed step still blocks a new switch, before and after restart.
+        let blocked = decide_context(
+            &store,
+            "task",
+            total + 1,
+            &guarded,
+            &[RoutingSignal::Write],
+            None,
+        )
+        .unwrap();
+        assert_eq!(blocked.reason, RoutingReason::SwitchBudgetExhausted);
+        drop(store);
+        let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+        let blocked = decide_context(
+            &reopened,
+            "task",
+            total + 2,
+            &guarded,
+            &[RoutingSignal::Write],
+            None,
+        )
+        .unwrap();
+        assert_eq!(blocked.reason, RoutingReason::SwitchBudgetExhausted);
+        assert_eq!(read_metadata(dir.path()).schema_version, 5);
+    }
+
+    /// Four tasks with two steps each. The least recently used one is `task-0`.
+    fn seeded_compact_store(
+        dir: &Path,
+        limits: RoutingStateLimits,
+    ) -> (RoutingStateStore, BTreeMap<String, String>) {
+        let store = RoutingStateStore::open(dir, limits).unwrap();
+        let mut digests = BTreeMap::new();
+        for step in 1..=2 {
+            for task in 0..4 {
+                let decision = decide_write(&store, &format!("task-{task}"), step).unwrap();
+                digests.insert(format!("task-{task}/{step}"), decision.decision_digest);
+            }
+        }
+        (store, digests)
+    }
+
+    fn assert_replays(
+        store: &RoutingStateStore,
+        digests: &BTreeMap<String, String>,
+        tasks: std::ops::Range<usize>,
+    ) {
+        for task in tasks {
+            for step in 1..=2 {
+                let replay = decide_write(store, &format!("task-{task}"), step).unwrap();
+                assert!(replay.replayed, "task-{task} step {step}");
+                assert_eq!(
+                    Some(&replay.decision_digest),
+                    digests.get(&format!("task-{task}/{step}"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crashes_before_the_compaction_commit_roll_back_to_the_prior_log() {
+        for point in [
+            MetadataFailurePoint::AfterJournalRename,
+            MetadataFailurePoint::BeforeSnapshotRename,
+            MetadataFailurePoint::BeforeCompactionJournalCommit,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let limits = compact_limits(4, 64 * 1024, 4);
+            let (store, digests) = seeded_compact_store(dir.path(), limits);
+            let salt = fs::read(dir.path().join("routing-state").join("salt")).unwrap();
+            inject_metadata_failure(point);
+            assert_eq!(
+                store.compact_for_test(),
+                Err(RoutingStateError::WriterFailure),
+                "{point:?}"
+            );
+            let health = store.health();
+            assert!(!health.ready);
+            assert_eq!(
+                (
+                    health.compactions_failed_total,
+                    health.compactions_completed_total,
+                    health.evicted_tasks_total
+                ),
+                (1, 0, 0)
+            );
+            // A failed compaction fails closed, so every routed request keeps capable.
+            assert_eq!(
+                decide_write(&store, "task-3", 3),
+                Err(RoutingStateError::WriterFailure)
+            );
+            drop(store);
+
+            let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+            assert_eq!(
+                fs::read(dir.path().join("routing-state").join("salt")).unwrap(),
+                salt
+            );
+            let metadata = read_metadata(dir.path());
+            assert_eq!(metadata.snapshot, None, "{point:?}");
+            assert_eq!(metadata.segments.len(), 1);
+            let files = state_files(dir.path());
+            assert!(
+                files.iter().all(|name| !name.starts_with("snapshot-")
+                    && !name.ends_with(".tmp")
+                    && name != METADATA_COMMIT_JOURNAL),
+                "{point:?}: {files:?}"
+            );
+            assert_eq!(reopened.active_tasks(), 4);
+            assert_replays(&reopened, &digests, 0..4);
+            // The next compaction completes.
+            reopened.compact_for_test().unwrap();
+            assert_eq!(reopened.active_tasks(), 3);
+            drop(reopened);
+            RoutingStateStore::open(dir.path(), limits).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_crash_after_the_compaction_commit_finishes_the_unlink_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 64 * 1024, 4);
+        let (store, digests) = seeded_compact_store(dir.path(), limits);
+        let salt = fs::read(dir.path().join("routing-state").join("salt")).unwrap();
+        inject_metadata_failure(MetadataFailurePoint::AfterCompactionJournalCommit);
+        assert_eq!(
+            store.compact_for_test(),
+            Err(RoutingStateError::WriterFailure)
+        );
+        assert!(!store.health().ready);
+        drop(store);
+        // The crash left the obsolete segment and the committed journal behind.
+        let files = state_files(dir.path());
+        assert!(files.contains(&METADATA_COMMIT_JOURNAL.to_string()));
+        assert!(files.iter().any(|name| name.starts_with("segment-")));
+
+        let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("routing-state").join("salt")).unwrap(),
+            salt
+        );
+        assert_eq!(
+            state_files(dir.path()),
+            vec![
+                "metadata.json".to_string(),
+                "salt".into(),
+                format!("snapshot-{:020}.bwl", 1),
+                "writer.lock".into(),
+            ]
+        );
+        let metadata = read_metadata(dir.path());
+        assert_eq!(metadata.schema_version, 5);
+        assert_eq!(metadata.snapshot.map(|s| s.generation), Some(1));
+        assert!(metadata.segments.is_empty());
+        assert!(reopened.health().ready);
+        assert_eq!(reopened.active_tasks(), 3);
+        assert_replays(&reopened, &digests, 1..4);
+        let resumed = decide_write(&reopened, "task-0", 3).unwrap();
+        assert_eq!(
+            (resumed.target, resumed.reason),
+            (RoutingTarget::Capable, RoutingReason::DefaultCapable)
+        );
+        // New history goes to the next segment index, never a reused one.
+        assert_eq!(read_metadata(dir.path()).segments[0].index, 1);
+        reopened.compact_for_test().unwrap();
+        drop(reopened);
+        let again = RoutingStateStore::open(dir.path(), limits).unwrap();
+        assert!(decide_write(&again, "task-0", 3).unwrap().replayed);
+        assert_eq!(
+            read_metadata(dir.path()).snapshot.map(|s| s.generation),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_compacted_store_with_no_segment_keeps_its_salt() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 64 * 1024, 4);
+        let (store, digests) = seeded_compact_store(dir.path(), limits);
+        store.compact_for_test().unwrap();
+        drop(store);
+        assert!(state_files(dir.path())
+            .iter()
+            .all(|name| !name.starts_with("segment-")));
+        // The snapshot is history: a missing salt is named, never re-minted over it.
+        let salt_path = dir.path().join("routing-state").join("salt");
+        let salt = fs::read(&salt_path).unwrap();
+        fs::remove_file(&salt_path).unwrap();
+        assert!(matches!(
+            RoutingStateStore::open(dir.path(), limits),
+            Err(RoutingStateError::MissingRoutingStateSalt)
+        ));
+        fs::write(&salt_path, &salt).unwrap();
+        fs::set_permissions(&salt_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+        assert_replays(&reopened, &digests, 1..4);
+    }
+
+    #[test]
+    fn snapshot_damage_or_a_stray_snapshot_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 64 * 1024, 4);
+        let (store, _) = seeded_compact_store(dir.path(), limits);
+        store.compact_for_test().unwrap();
+        drop(store);
+        let root = dir.path().join("routing-state");
+        let path = snapshot_path(&root, 1);
+        let original = fs::read(&path).unwrap();
+        let mut damaged = original.clone();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 0x01;
+        fs::write(&path, &damaged).unwrap();
+        assert!(matches!(
+            RoutingStateStore::open(dir.path(), limits),
+            Err(RoutingStateError::Corrupt)
+        ));
+        fs::write(&path, &original).unwrap();
+        let stray = snapshot_path(&root, 7);
+        fs::write(&stray, &original).unwrap();
+        fs::set_permissions(&stray, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            RoutingStateStore::open(dir.path(), limits),
+            Err(RoutingStateError::Corrupt)
+        ));
+        fs::remove_file(&stray).unwrap();
+        RoutingStateStore::open(dir.path(), limits).unwrap();
+    }
+
+    #[test]
+    fn retention_upgrades_a_schema_four_store_and_refuses_a_silent_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let refuse = RoutingStateLimits {
+            max_active_tasks: 4,
+            segment_bytes: 64 * 1024,
+            max_segments: 4,
+            ..RoutingStateLimits::default()
+        };
+        let store = RoutingStateStore::open(dir.path(), refuse).unwrap();
+        let first = decide_write(&store, "task", 1).unwrap();
+        drop(store);
+        assert_eq!(read_metadata(dir.path()).schema_version, 4);
+
+        let compact = compact_limits(4, 64 * 1024, 4);
+        let store = RoutingStateStore::open(dir.path(), compact).unwrap();
+        let replay = decide_write(&store, "task", 1).unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.decision_digest, first.decision_digest);
+        drop(store);
+        assert_eq!(read_metadata(dir.path()).schema_version, 5);
+
+        let metadata_before = fs::read(dir.path().join("routing-state").join("metadata.json"));
+        let error = match RoutingStateStore::open(dir.path(), refuse) {
+            Err(error) => error,
+            Ok(_) => panic!("a schema-5 store must not open without retention"),
+        };
+        assert_eq!(error, RoutingStateError::RetentionModeDowngrade);
+        assert_eq!(
+            error.startup_unavailable_cause(),
+            RoutingUnavailableCauseV3::StartupUnavailable
+        );
+        // The refusal mutates nothing.
+        assert_eq!(
+            fs::read(dir.path().join("routing-state").join("metadata.json")).unwrap(),
+            metadata_before.unwrap()
+        );
+        RoutingStateStore::open(dir.path(), compact).unwrap();
+    }
+
+    #[test]
+    fn invalid_retention_limits_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for retention in [
+            RoutingRetention::CompactLruTtl {
+                idle_task_ttl_ms: 0,
+                compact_at_segment_ratio_ppm: 750_000,
+            },
+            RoutingRetention::CompactLruTtl {
+                idle_task_ttl_ms: 1,
+                compact_at_segment_ratio_ppm: 0,
+            },
+            RoutingRetention::CompactLruTtl {
+                idle_task_ttl_ms: 1,
+                compact_at_segment_ratio_ppm: 1_000_001,
+            },
+        ] {
+            assert!(matches!(
+                RoutingStateStore::open(
+                    dir.path(),
+                    RoutingStateLimits {
+                        retention,
+                        ..RoutingStateLimits::default()
+                    }
+                ),
+                Err(RoutingStateError::Invalid)
+            ));
+        }
+        assert_eq!(
+            RoutingRetention::from_config(None),
+            RoutingRetention::RefuseAtCapacity
+        );
+        assert_eq!(
+            RoutingRetention::from_config(Some(&RoutingRetentionConfig::default())),
+            RoutingRetention::RefuseAtCapacity
+        );
+    }
+
+    #[test]
+    fn a_task_that_resumes_at_the_last_step_id_never_overflows() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 64 * 1024, 4);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        let last = decide_write(&store, "edge", u64::MAX).unwrap();
+        assert_eq!(last.target, RoutingTarget::Capable);
+        assert!(decide_write(&store, "edge", u64::MAX).unwrap().replayed);
+        assert_eq!(
+            decide_write(&store, "edge", u64::MAX - 1),
+            Err(RoutingStateError::StepConflict)
+        );
+        store.compact_for_test().unwrap();
+        drop(store);
+        let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+        assert!(decide_write(&reopened, "edge", u64::MAX).unwrap().replayed);
+    }
+
+    /// Rewrites the first record of segment 0 with `edit`, then reseals its digests over
+    /// `prior_state`, its frame CRC, and the committed segment length.
+    fn reseal_first_record(dir: &Path, prior_state: &str, edit: impl FnOnce(&mut StoredRecord)) {
+        let root = dir.join("routing-state");
+        let segment = segment_path(&root, 0);
+        let mut stored = decode_segment(&fs::read(&segment).unwrap())
+            .unwrap()
+            .0
+            .remove(0);
+        edit(&mut stored);
+        stored.state_digest = state_digest(StateDigestInput {
+            prior_state,
+            task_ref: &stored.task_ref,
+            step_id: stored.step_id,
+            route_digest: &stored.route_digest,
+            profile_digest: &stored.profile_digest,
+            signals: &stored.signals,
+            target: stored.target,
+            reason: stored.reason,
+            source: stored.source,
+            context_tokens: stored.context_tokens,
+        });
+        stored.decision_digest = digest(
+            b"bowline.routing.decision.v1",
+            &(
+                &stored.task_ref,
+                stored.step_id,
+                &stored.route_digest,
+                &stored.profile_digest,
+                stored.target,
+                stored.reason,
+                stored.source,
+                &stored.state_digest,
+            ),
+        );
+        let mut frame = Vec::new();
+        encode_frame(&mut frame, &serde_json::to_vec(&stored).unwrap()).unwrap();
+        fs::write(&segment, &frame).unwrap();
+        let mut metadata = read_metadata(dir);
+        metadata.segments[0].bytes = frame.len() as u64;
+        fs::write(
+            root.join("metadata.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_evicted_task_returning_at_step_one_starts_capable_even_with_an_eager_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 64 * 1024, 4);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        decide_write(&store, "evicted", 1).unwrap();
+        assert_eq!(
+            decide_write(&store, "evicted", 2).unwrap().target,
+            RoutingTarget::Efficient
+        );
+        for task in ["b", "c", "d", "e"] {
+            decide_write(&store, task, 1).unwrap();
+        }
+        assert_eq!(store.health().evicted_tasks_total, 1);
+        // The eager profile selects efficient for a write at once, yet the returning task starts
+        // fresh and capable.
+        let returned = decide_write(&store, "evicted", 1).unwrap();
+        assert!(!returned.replayed);
+        assert_eq!(
+            (returned.target, returned.reason),
+            (RoutingTarget::Capable, RoutingReason::DefaultCapable)
+        );
+        // A safety override keeps its own reason.
+        let critical = store
+            .decide(
+                "critical",
+                1,
+                "sha256:route",
+                &eager_profile(),
+                vec![RoutingSignal::CriticalError],
+            )
+            .unwrap();
+        assert_eq!(critical.target, RoutingTarget::Capable);
+        assert_ne!(critical.reason, RoutingReason::DefaultCapable);
+        drop(store);
+        let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+        let replay = decide_write(&reopened, "evicted", 1).unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.decision_digest, returned.decision_digest);
+    }
+
+    #[test]
+    fn a_resealed_efficient_first_step_of_an_absent_task_is_corrupt_under_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 64 * 1024, 4);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        decide_write(&store, "fresh", 1).unwrap();
+        drop(store);
+        reseal_first_record(dir.path(), EMPTY_STATE, |stored| {
+            stored.target = RoutingTarget::Efficient;
+            stored.reason = RoutingReason::RecentProgress;
+        });
+        assert!(matches!(
+            RoutingStateStore::open(dir.path(), limits),
+            Err(RoutingStateError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn a_delayed_dispatch_from_an_evicted_lifetime_never_marks_its_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 64 * 1024, 4);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        decide_write(&store, "task", 1).unwrap();
+        let stale = decide_write(&store, "task", 2).unwrap();
+        assert_eq!(stale.target, RoutingTarget::Efficient);
+        for task in ["b", "c", "d", "e"] {
+            decide_write(&store, task, 1).unwrap();
+        }
+        assert_eq!(store.health().evicted_tasks_total, 1);
+        // The replacement repeats the same signals, so its step 2 has the same identity.
+        assert!(!decide_write(&store, "task", 1).unwrap().replayed);
+        let fresh = decide_write(&store, "task", 2).unwrap();
+        assert!(!fresh.replayed);
+        assert_eq!(
+            (
+                &fresh.task_ref,
+                fresh.step_id,
+                fresh.target,
+                &fresh.decision_digest
+            ),
+            (
+                &stale.task_ref,
+                stale.step_id,
+                stale.target,
+                &stale.decision_digest
+            )
+        );
+        store.record_candidate_dispatch(&stale);
+        assert_eq!(store.candidate_dispatched_step(&fresh.task_ref), None);
+        store.record_candidate_dispatch(&fresh);
+        assert_eq!(store.candidate_dispatched_step(&fresh.task_ref), Some(2));
+        // A replay of the step belongs to the same lifetime.
+        let replay = decide_write(&store, "task", 2).unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.lifetime_id, fresh.lifetime_id);
+        assert_ne!(replay.lifetime_id, stale.lifetime_id);
+    }
+
+    #[test]
+    fn a_corrupt_committed_snapshot_keeps_the_prior_generation_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 64 * 1024, 4);
+        let (store, _) = seeded_compact_store(dir.path(), limits);
+        store.compact_for_test().unwrap();
+        decide_write(&store, "task-1", 3).unwrap();
+        inject_metadata_failure(MetadataFailurePoint::AfterCompactionJournalCommit);
+        assert_eq!(
+            store.compact_for_test(),
+            Err(RoutingStateError::WriterFailure)
+        );
+        drop(store);
+        let root = dir.path().join("routing-state");
+        let prior = snapshot_path(&root, 1);
+        let replacement = snapshot_path(&root, 2);
+        let prior_bytes = fs::read(&prior).unwrap();
+        let original = fs::read(&replacement).unwrap();
+        let mut damaged = original.clone();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 0x01;
+        fs::write(&replacement, &damaged).unwrap();
+        let files = state_files(dir.path());
+        assert!(files.contains(&METADATA_COMMIT_JOURNAL.to_string()));
+        assert!(files.iter().any(|name| name.starts_with("segment-")));
+
+        assert!(matches!(
+            RoutingStateStore::open(dir.path(), limits),
+            Err(RoutingStateError::Corrupt)
+        ));
+        // Nothing was unlinked: the prior snapshot, its log, and the journal remain.
+        assert_eq!(state_files(dir.path()), files);
+        assert_eq!(fs::read(&prior).unwrap(), prior_bytes);
+
+        // With the replacement intact, recovery finishes the unlink.
+        fs::write(&replacement, &original).unwrap();
+        let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+        assert!(decide_write(&reopened, "task-1", 3).unwrap().replayed);
+        let files = state_files(dir.path());
+        assert!(!files.contains(&METADATA_COMMIT_JOURNAL.to_string()));
+        assert!(!files.iter().any(|name| name.starts_with("segment-")));
+        assert!(!prior.exists());
+    }
+
+    #[test]
+    fn the_recent_window_is_bounded_at_every_commit_and_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 1_048_576, 4);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        let window = MAX_RECENT_WINDOW as u64;
+        for step in 1..=window {
+            decide_write(&store, "task", step).unwrap();
+        }
+        assert!(decide_write(&store, "task", 1).unwrap().replayed);
+        decide_write(&store, "task", window + 1).unwrap();
+        // The commit of step `window + 1` removed step 1 at once, with no compaction.
+        assert_eq!(
+            decide_write(&store, "task", 1),
+            Err(RoutingStateError::StepConflict)
+        );
+        assert!(decide_write(&store, "task", 2).unwrap().replayed);
+        assert_eq!(store.health().compactions_completed_total, 0);
+        let task_window = |store: &RoutingStateStore| {
+            let data = store.data.lock().unwrap();
+            let task = data.tasks.values().next().unwrap();
+            (task.base_step, task.records.len(), task.pruned)
+        };
+        let live = task_window(&store);
+        assert_eq!((live.0, live.1), (1, MAX_RECENT_WINDOW));
+        drop(store);
+        let reopened = RoutingStateStore::open(dir.path(), limits).unwrap();
+        assert_eq!(task_window(&reopened), live);
+        assert_eq!(
+            decide_write(&reopened, "task", 1),
+            Err(RoutingStateError::StepConflict)
+        );
+        assert!(decide_write(&reopened, "task", 2).unwrap().replayed);
+    }
+
+    #[test]
+    fn an_incoherent_pruned_history_in_a_snapshot_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 1_048_576, 4);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        for step in 1..=MAX_RECENT_WINDOW as u64 + 5 {
+            decide_write(&store, "task", step).unwrap();
+        }
+        store.compact_for_test().unwrap();
+        drop(store);
+        let root = dir.path().join("routing-state");
+        let path = snapshot_path(&root, 1);
+        let original = fs::read(&path).unwrap();
+        let reseal = |pruned: Option<PrunedRoutingHistory>| {
+            let (frames, _, torn) = split_frames(&original).unwrap();
+            assert!(!torn);
+            let mut entry: SnapshotTask = serde_json::from_slice(frames[1]).unwrap();
+            assert_ne!(entry.pruned, PrunedRoutingHistory::default());
+            if let Some(pruned) = pruned {
+                entry.pruned = pruned;
+            }
+            let mut bytes = Vec::new();
+            encode_frame(&mut bytes, frames[0]).unwrap();
+            encode_frame(&mut bytes, &serde_json::to_vec(&entry).unwrap()).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let mut crc = Hasher::new();
+            crc.update(&bytes);
+            let mut metadata = read_metadata(dir.path());
+            let snapshot = metadata.snapshot.as_mut().unwrap();
+            snapshot.bytes = bytes.len() as u64;
+            snapshot.crc32 = crc.finalize();
+            fs::write(
+                root.join("metadata.json"),
+                serde_json::to_vec(&metadata).unwrap(),
+            )
+            .unwrap();
+        };
+        // A faithful reseal opens, so only the summary itself can fail the next one.
+        reseal(None);
+        drop(RoutingStateStore::open(dir.path(), limits).unwrap());
+        // An efficient last step with no switch passes every bound against `base_step`.
+        reseal(Some(PrunedRoutingHistory {
+            switches: 0,
+            last_target: Some(RoutingTarget::Efficient),
+            steps_since_efficient: None,
+        }));
+        assert!(matches!(
+            RoutingStateStore::open(dir.path(), limits),
+            Err(RoutingStateError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn a_schema_four_log_is_validated_under_schema_four_rules_before_conversion() {
+        let refuse = RoutingStateLimits {
+            max_active_tasks: 4,
+            segment_bytes: 64 * 1024,
+            max_segments: 4,
+            ..RoutingStateLimits::default()
+        };
+        let compact = compact_limits(4, 64 * 1024, 4);
+
+        // A schema-4 log never holds a task that starts past step 1.
+        let dir = tempfile::tempdir().unwrap();
+        let store = RoutingStateStore::open(dir.path(), refuse).unwrap();
+        decide_write(&store, "task", 1).unwrap();
+        drop(store);
+        reseal_first_record(dir.path(), RESUMED_STATE, |stored| {
+            stored.step_id = 5;
+            stored.target = RoutingTarget::Capable;
+            stored.reason = RoutingReason::DefaultCapable;
+        });
+        let metadata_before = fs::read(dir.path().join("routing-state").join("metadata.json"));
+        assert!(matches!(
+            RoutingStateStore::open(dir.path(), compact),
+            Err(RoutingStateError::Corrupt)
+        ));
+        assert_eq!(read_metadata(dir.path()).schema_version, 4);
+        assert_eq!(
+            fs::read(dir.path().join("routing-state").join("metadata.json")).unwrap(),
+            metadata_before.unwrap()
+        );
+        assert!(state_files(dir.path())
+            .iter()
+            .all(|name| !name.starts_with("snapshot-")));
+
+        // A valid schema-4 log with an efficient first step converts to a snapshot, and a crash
+        // inside the conversion rolls back to the schema-4 log.
+        let dir = tempfile::tempdir().unwrap();
+        let store = RoutingStateStore::open(dir.path(), refuse).unwrap();
+        let first = decide_write(&store, "task", 1).unwrap();
+        assert_eq!(first.target, RoutingTarget::Efficient);
+        drop(store);
+        inject_metadata_failure(MetadataFailurePoint::BeforeCompactionJournalCommit);
+        assert!(RoutingStateStore::open(dir.path(), compact).is_err());
+        let store = RoutingStateStore::open(dir.path(), compact).unwrap();
+        let metadata = read_metadata(dir.path());
+        assert_eq!(metadata.schema_version, 5);
+        assert_eq!(metadata.snapshot.map(|s| s.generation), Some(1));
+        assert!(metadata.segments.is_empty());
+        assert_eq!(store.health().evicted_tasks_total, 0);
+        drop(store);
+        let reopened = RoutingStateStore::open(dir.path(), compact).unwrap();
+        let replay = decide_write(&reopened, "task", 1).unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.decision_digest, first.decision_digest);
+    }
+
+    #[test]
+    fn an_idle_task_ttl_above_the_config_ceiling_is_invalid() {
+        let retention = |idle_task_ttl_ms| RoutingStateLimits {
+            retention: RoutingRetention::CompactLruTtl {
+                idle_task_ttl_ms,
+                compact_at_segment_ratio_ppm: 750_000,
+            },
+            ..RoutingStateLimits::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            RoutingStateStore::open(dir.path(), retention(MAX_ROUTING_IDLE_TASK_TTL_MS + 1)),
+            Err(RoutingStateError::Invalid)
+        ));
+        assert!(matches!(
+            RoutingStateStore::open(dir.path(), retention(u64::MAX)),
+            Err(RoutingStateError::Invalid)
+        ));
+        RoutingStateStore::open(dir.path(), retention(MAX_ROUTING_IDLE_TASK_TTL_MS)).unwrap();
     }
 }

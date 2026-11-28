@@ -366,6 +366,73 @@ pub fn select_stage_cache_aware(
     context_tokens: Option<u64>,
     prior_candidate_dispatched: bool,
 ) -> Result<RoutingSelection, RoutingError> {
+    select_stage_cache_aware_after_pruning(
+        profile,
+        PrunedRoutingHistory::default(),
+        prior_steps,
+        prior_targets,
+        current_step,
+        context_tokens,
+        prior_candidate_dispatched,
+    )
+}
+
+/// A content-free summary of task steps that bounded working-state retention removed. With it,
+/// the cache guard reads the same switch count and dwell as it would over the full history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrunedRoutingHistory {
+    /// The number of `capable -> efficient` switches inside the removed steps, with the first
+    /// removed `efficient` step counted as a switch.
+    pub switches: u64,
+    /// The target of the last removed step. `None` when no step was removed.
+    pub last_target: Option<RoutingTarget>,
+    /// The number of removed steps after the last removed `efficient` step. `None` when no
+    /// removed step selected `efficient`.
+    pub steps_since_efficient: Option<u64>,
+}
+
+impl PrunedRoutingHistory {
+    /// Folds steps, oldest first, into the summary.
+    pub fn extend(&mut self, targets: impl IntoIterator<Item = RoutingTarget>) {
+        for target in targets {
+            if target == RoutingTarget::Efficient {
+                if self.last_target != Some(RoutingTarget::Efficient) {
+                    self.switches = self.switches.saturating_add(1);
+                }
+                self.steps_since_efficient = Some(0);
+            } else if let Some(steps) = self.steps_since_efficient.as_mut() {
+                *steps = steps.saturating_add(1);
+            }
+            self.last_target = Some(target);
+        }
+    }
+
+    /// Whether the fields agree with each other, as `extend` always leaves them. An `efficient`
+    /// last step means at least one switch and a dwell of zero. No switch means no `efficient`
+    /// step. A `capable` last step after a switch has a dwell of at least one.
+    pub fn validate(&self) -> bool {
+        match (self.last_target, self.switches, self.steps_since_efficient) {
+            (None, switches, steps) => switches == 0 && steps.is_none(),
+            (Some(RoutingTarget::Efficient), switches, steps) => switches >= 1 && steps == Some(0),
+            (Some(RoutingTarget::Capable), 0, steps) => steps.is_none(),
+            (Some(RoutingTarget::Capable), _, steps) => steps.is_some_and(|steps| steps >= 1),
+        }
+    }
+}
+
+/// Cache-aware selection over a retained suffix of the task history. `pruned` summarizes the
+/// removed prefix. The threshold window needs no summary, because retention always keeps at
+/// least `MAX_RECENT_WINDOW` steps. A default `pruned` gives exactly `select_stage_cache_aware`.
+pub fn select_stage_cache_aware_after_pruning(
+    profile: &StageRoutingProfile,
+    pruned: PrunedRoutingHistory,
+    prior_steps: &[RoutingStep],
+    prior_targets: &[RoutingTarget],
+    current_step: &RoutingStep,
+    context_tokens: Option<u64>,
+    prior_candidate_dispatched: bool,
+) -> Result<RoutingSelection, RoutingError> {
     let selection = select_stage_thresholds(profile, prior_steps, current_step)?;
     if prior_targets.len() != prior_steps.len() {
         return Err(RoutingError::HistoryMismatch);
@@ -373,7 +440,8 @@ pub fn select_stage_cache_aware(
     let Some(guard) = profile.cache_guard else {
         return Ok(selection);
     };
-    let prior_efficient = prior_targets.last() == Some(&RoutingTarget::Efficient);
+    let last_prior_target = prior_targets.last().copied().or(pruned.last_target);
+    let prior_efficient = last_prior_target == Some(RoutingTarget::Efficient);
     // No safety override fired, so the task stays on efficient rather than paying a switch back.
     let selection = if prior_efficient && selection.reason == RoutingReason::DefaultCapable {
         RoutingSelection {
@@ -402,23 +470,13 @@ pub fn select_stage_cache_aware(
         }
         return Ok(selection);
     }
-    let switches = prior_targets
-        .iter()
-        .enumerate()
-        .filter(|(index, target)| {
-            **target == RoutingTarget::Efficient
-                && (*index == 0 || prior_targets[index - 1] == RoutingTarget::Capable)
-        })
-        .count();
-    if switches >= guard.max_switches_per_task as usize {
+    let mut history = pruned;
+    history.extend(prior_targets.iter().copied());
+    if history.switches >= u64::from(guard.max_switches_per_task) {
         return blocked(RoutingReason::SwitchBudgetExhausted);
     }
-    if let Some(last_efficient) = prior_targets
-        .iter()
-        .rposition(|target| *target == RoutingTarget::Efficient)
-    {
-        let dwell = prior_targets.len() - last_efficient - 1;
-        if dwell < guard.min_dwell_steps as usize {
+    if let Some(dwell) = history.steps_since_efficient {
+        if dwell < u64::from(guard.min_dwell_steps) {
             return blocked(RoutingReason::SwitchDwellActive);
         }
     }
@@ -1124,6 +1182,43 @@ mod tests {
     }
 
     #[test]
+    fn an_incoherent_pruned_history_summary_does_not_validate() {
+        let efficient = Some(RoutingTarget::Efficient);
+        let capable = Some(RoutingTarget::Capable);
+        for (switches, last_target, steps_since_efficient) in [
+            (1, None, None),
+            (0, None, Some(0)),
+            (0, efficient, None),
+            (0, efficient, Some(0)),
+            (1, efficient, None),
+            (1, efficient, Some(2)),
+            (0, capable, Some(1)),
+            (2, capable, None),
+            (1, capable, Some(0)),
+        ] {
+            let pruned = PrunedRoutingHistory {
+                switches,
+                last_target,
+                steps_since_efficient,
+            };
+            assert!(!pruned.validate(), "{pruned:?}");
+        }
+        for (switches, last_target, steps_since_efficient) in [
+            (0, None, None),
+            (0, capable, None),
+            (1, efficient, Some(0)),
+            (3, capable, Some(4)),
+        ] {
+            let pruned = PrunedRoutingHistory {
+                switches,
+                last_target,
+                steps_since_efficient,
+            };
+            assert!(pruned.validate(), "{pruned:?}");
+        }
+    }
+
+    #[test]
     fn a_neutral_step_keeps_a_guarded_task_on_efficient() {
         let guarded = oscillating_profile(Some(guard(1, 1, None)));
         let steps = [step(&[RoutingSignal::Write]), step(&[]), step(&[])];
@@ -1373,6 +1468,54 @@ mod tests {
                 });
                 let selections = run_task_dispatching(&profile, &steps, &oversized, dispatched);
                 prop_assert!(selections.iter().all(|s| s.target == RoutingTarget::Capable));
+            }
+
+            #[test]
+            fn a_pruned_history_summary_selects_exactly_as_the_full_history(
+                mut profile in stage_profile(),
+                guard in prop::option::of(cache_guard()),
+                steps in steps(),
+                prior_targets in targets(),
+                split in 0usize..=34,
+                context in prop::option::of(0u64..=200),
+                dispatched in any::<bool>(),
+            ) {
+                profile.cache_guard = guard;
+                // The retained suffix always covers the recent window, as retention guarantees.
+                let prior_steps = (0..prior_targets.len())
+                    .map(|index| steps[index % steps.len()].clone())
+                    .collect::<Vec<_>>();
+                let current = &steps[0];
+                let full = select_stage_cache_aware(
+                    &profile,
+                    &prior_steps,
+                    &prior_targets,
+                    current,
+                    context,
+                    dispatched,
+                );
+                let mut pruned = PrunedRoutingHistory::default();
+                pruned.extend(prior_targets[..split].iter().copied());
+                let retained = select_stage_cache_aware_after_pruning(
+                    &profile,
+                    pruned,
+                    &prior_steps[split..],
+                    &prior_targets[split..],
+                    current,
+                    context,
+                    dispatched,
+                );
+                prop_assert_eq!(full, retained);
+            }
+
+            #[test]
+            fn every_folded_history_summary_validates(prior_targets in targets()) {
+                let mut pruned = PrunedRoutingHistory::default();
+                prop_assert!(pruned.validate());
+                for target in prior_targets {
+                    pruned.extend([target]);
+                    prop_assert!(pruned.validate(), "{pruned:?}");
+                }
             }
 
             #[test]
