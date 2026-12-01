@@ -1,0 +1,431 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bowline Placement Decision v1",
+  "description": "Wire contract of POST /v1/placement/decision. A request carries only a content-free workload identity, token estimates, and optional canonical stage signals. A response is advisory-only.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/placementRequest"
+    },
+    {
+      "$ref": "#/$defs/placementResponse"
+    }
+  ],
+  "$defs": {
+    "nonNegativeInteger": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "positiveInteger": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "taskReference": {
+      "type": "string",
+      "pattern": "^hmac-sha256:[0-9a-f]{64}$"
+    },
+    "requestIdentifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,128}$"
+    },
+    "nullableRequestIdentifier": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/requestIdentifier"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "supplyId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "protocol": {
+      "enum": [
+        "chat-completions",
+        "responses",
+        "embeddings"
+      ]
+    },
+    "taskClass": {
+      "enum": [
+        "mechanical",
+        "heavy-lifting",
+        "taste-sensitive",
+        "judgment",
+        "unclassified"
+      ]
+    },
+    "unplaceableReason": {
+      "enum": [
+        "no-policy-feasible-supply",
+        "no-available-supply",
+        "no-supply-clears-floor",
+        "no-modeled-cost"
+      ]
+    },
+    "routingSignal": {
+      "enum": [
+        "exploration",
+        "write",
+        "test-passed",
+        "test-failed",
+        "tool-error",
+        "no-progress",
+        "critical-error",
+        "context-pressure"
+      ]
+    },
+    "routingTarget": {
+      "enum": [
+        "capable",
+        "efficient"
+      ]
+    },
+    "routingReason": {
+      "enum": [
+        "current-critical-error",
+        "current-context-pressure",
+        "recent-no-progress",
+        "recent-errors",
+        "recent-exploration",
+        "recent-progress",
+        "default-capable",
+        "switch-budget-exhausted",
+        "switch-dwell-active",
+        "switch-context-too-large"
+      ]
+    },
+    "workload": {
+      "description": "Content-free workload identity. A raw API key has no field: only its sha256 digest is accepted.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "api_key_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "route": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^/[A-Za-z0-9/._-]{0,127}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "app": {
+          "$ref": "#/$defs/nullableRequestIdentifier"
+        },
+        "team": {
+          "$ref": "#/$defs/nullableRequestIdentifier"
+        },
+        "environment": {
+          "$ref": "#/$defs/nullableRequestIdentifier"
+        },
+        "cost_center": {
+          "$ref": "#/$defs/nullableRequestIdentifier"
+        },
+        "tags": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/requestIdentifier"
+          }
+        }
+      }
+    },
+    "placementStage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "route_id",
+        "task_id",
+        "step_id",
+        "signals"
+      ],
+      "properties": {
+        "route_id": {
+          "$ref": "#/$defs/requestIdentifier"
+        },
+        "task_id": {
+          "$ref": "#/$defs/requestIdentifier"
+        },
+        "step_id": {
+          "$ref": "#/$defs/positiveInteger"
+        },
+        "signals": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/routingSignal"
+          }
+        },
+        "context_tokens": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/nonNegativeInteger"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "placementRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "workload",
+        "protocol",
+        "est_input_tokens",
+        "est_output_tokens"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "workload": {
+          "$ref": "#/$defs/workload"
+        },
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "declared_task_class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/taskClass"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "est_input_tokens": {
+          "$ref": "#/$defs/nonNegativeInteger"
+        },
+        "est_output_tokens": {
+          "$ref": "#/$defs/nonNegativeInteger"
+        },
+        "stage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/placementStage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "stageDecision": {
+      "description": "policy_feasible is false when the policy does not allow selected_supply_id for this workload. The caller must not dispatch an infeasible stage supply.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "selected_supply_id",
+        "policy_feasible",
+        "reason",
+        "state_digest",
+        "task_ref"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/routingTarget"
+        },
+        "selected_supply_id": {
+          "$ref": "#/$defs/supplyId"
+        },
+        "policy_feasible": {
+          "type": "boolean"
+        },
+        "reason": {
+          "$ref": "#/$defs/routingReason"
+        },
+        "state_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "task_ref": {
+          "$ref": "#/$defs/taskReference"
+        }
+      },
+      "if": {
+        "properties": {
+          "target": {
+            "const": "efficient"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reason": {
+            "const": "recent-progress"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "reason": {
+            "not": {
+              "const": "recent-progress"
+            }
+          }
+        }
+      }
+    },
+    "placementResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "decision_id",
+        "policy_digest",
+        "registry_digest",
+        "task_class",
+        "floor",
+        "feasible_supply_ids",
+        "recommended_supply_id",
+        "recommended_est_cost_usd",
+        "unplaceable_reason",
+        "stage_decision",
+        "authority"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "decision_id": {
+          "$ref": "#/$defs/digest"
+        },
+        "policy_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "registry_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "task_class": {
+          "$ref": "#/$defs/taskClass"
+        },
+        "floor": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "feasible_supply_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/supplyId"
+          },
+          "uniqueItems": true
+        },
+        "recommended_supply_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/supplyId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recommended_est_cost_usd": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unplaceable_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/unplaceableReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stage_decision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/stageDecision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "authority": {
+          "const": "advisory-only"
+        }
+      },
+      "if": {
+        "properties": {
+          "recommended_supply_id": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "recommended_est_cost_usd": {
+            "type": "null"
+          },
+          "unplaceable_reason": {
+            "$ref": "#/$defs/unplaceableReason"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "unplaceable_reason": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    "errorResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "error"
+      ],
+      "properties": {
+        "error": {
+          "enum": [
+            "unauthorized",
+            "overloaded",
+            "body_too_large",
+            "invalid_request",
+            "unknown_route",
+            "step_conflict",
+            "routing_unavailable",
+            "placement_unavailable",
+            "internal"
+          ]
+        }
+      }
+    }
+  }
+}
