@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bowline Routing Signals v1",
+  "description": "Content-free stage routing contract: the canonical signal vocabulary, the fail-closed signal projection envelope, the stage cache guard, and the deterministic stage outcome.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/signalProjectionEnvelope"
+    },
+    {
+      "$ref": "#/$defs/stageCacheGuard"
+    },
+    {
+      "$ref": "#/$defs/routingOutcome"
+    }
+  ],
+  "$defs": {
+    "guardSteps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 64
+    },
+    "routingSignal": {
+      "enum": [
+        "exploration",
+        "write",
+        "test-passed",
+        "test-failed",
+        "tool-error",
+        "no-progress",
+        "critical-error",
+        "context-pressure"
+      ]
+    },
+    "progressSignal": {
+      "description": "The signals that claim progress. Only they can move a task to the efficient target.",
+      "enum": [
+        "write",
+        "test-passed"
+      ]
+    },
+    "routingSignals": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/routingSignal"
+      }
+    },
+    "routingTarget": {
+      "enum": [
+        "capable",
+        "efficient"
+      ]
+    },
+    "routingReason": {
+      "enum": [
+        "current-critical-error",
+        "current-context-pressure",
+        "recent-no-progress",
+        "recent-errors",
+        "recent-exploration",
+        "recent-progress",
+        "default-capable",
+        "switch-budget-exhausted",
+        "switch-dwell-active",
+        "switch-context-too-large"
+      ]
+    },
+    "signalProjectionEnvelope": {
+      "description": "One projected step. An uncertain outcome fails closed: its signals never claim progress.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "signals"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "selected",
+            "uncertain"
+          ]
+        },
+        "signals": {
+          "$ref": "#/$defs/routingSignals"
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "uncertain"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "signals": {
+            "not": {
+              "contains": {
+                "$ref": "#/$defs/progressSignal"
+              }
+            }
+          }
+        }
+      }
+    },
+    "stageCacheGuard": {
+      "description": "Operator bounds on capable-to-efficient switches inside one task.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_switches_per_task",
+        "min_dwell_steps"
+      ],
+      "properties": {
+        "max_switches_per_task": {
+          "$ref": "#/$defs/guardSteps"
+        },
+        "min_dwell_steps": {
+          "$ref": "#/$defs/guardSteps"
+        },
+        "max_switch_context_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "min_break_even_steps": {
+          "$ref": "#/$defs/guardSteps"
+        }
+      }
+    },
+    "routingOutcome": {
+      "description": "A deterministic stage selection. The efficient target always carries recent-progress, and every other reason carries capable.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "reason"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/routingTarget"
+        },
+        "reason": {
+          "$ref": "#/$defs/routingReason"
+        }
+      },
+      "if": {
+        "properties": {
+          "target": {
+            "const": "efficient"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reason": {
+            "const": "recent-progress"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "reason": {
+            "not": {
+              "const": "recent-progress"
+            }
+          }
+        }
+      }
+    }
+  }
+}
