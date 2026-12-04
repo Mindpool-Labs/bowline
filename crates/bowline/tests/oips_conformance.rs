@@ -1,6 +1,7 @@
 //! Conformance of the placement API and the stage routing contract with their published JSON
-//! schemas. The placement test serves the real router on a loopback listener and validates every
-//! reference request and every live response.
+//! schemas. The placement tests serve the real router on a loopback listener. They validate every
+//! reference request and every live response, and they pin the golden vectors of
+//! `schemas/golden/placement-decision-v1.golden.json` to the live responses.
 
 use std::{
     path::{Path, PathBuf},
@@ -22,7 +23,7 @@ use bowline_core::{
 use bowline_gateway::{
     routing_api::{PlacementContext, RoutingApiServer, RoutingApiState},
     routing_state::RoutingStateStore,
-    writer::{spawn_managed_writer, ManagedWriterOptions},
+    writer::{spawn_managed_writer, ManagedWriter, ManagedWriterOptions},
 };
 use jsonschema::{Draft, JSONSchema};
 use serde_json::{json, Value};
@@ -158,63 +159,120 @@ async fn post(client: &reqwest::Client, url: &str, body: &Value) -> (u16, Value)
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
+/// Writes a fixed task reference key before the store opens, so that a golden vector can pin
+/// `task_ref`, `state_digest`, and `decision_id`.
+fn seed_routing_state_salt(ledger_dir: &Path, salt: &[u8; 32]) {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let root = ledger_dir.join("routing-state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("salt"))
+        .unwrap()
+        .write_all(salt)
+        .unwrap();
+}
+
+/// The real placement router on a loopback listener, built from the placement fixtures.
+struct LivePlacement {
+    url: String,
+    client: reqwest::Client,
+    server: RoutingApiServer,
+    writer: ManagedWriter,
+    _ledger: tempfile::TempDir,
+    _routing: tempfile::TempDir,
+}
+
+impl LivePlacement {
+    async fn start(routing_state_salt: Option<[u8; 32]>) -> Self {
+        std::env::set_var(AUTH_ENV, AUTH);
+        let policy = PolicyBundle::from_yaml(&placement_fixture("policy.yaml")).unwrap();
+        let registry = Registry::from_json(&placement_fixture("registry.json")).unwrap();
+        let registry_digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(placement_fixture("registry.json").as_bytes())
+        );
+        let owned_costs =
+            load_owned_cost_catalog(Some(&placement_fixture("tco.yaml")), None, &registry).unwrap();
+        let ledger = tempfile::tempdir().unwrap();
+        let writer = spawn_managed_writer(ManagedWriterOptions {
+            directory: ledger.path().to_path_buf(),
+            policy_digest: policy.digest().to_owned(),
+            registry_digest: registry_digest.clone(),
+            attribution_digest: None,
+            owned_cost_digest: Some(owned_costs.normalized_digest().to_owned()),
+            passive_profile_digest: None,
+            passive_input_digest: None,
+            segment_bytes: 1024 * 1024,
+            max_segments: 8,
+            queue_capacity: 1024,
+        })
+        .unwrap();
+        let placement = PlacementContext::new(
+            Arc::new(policy),
+            Arc::new(registry),
+            registry_digest,
+            QualityFloors::default(),
+            owned_costs,
+            writer.clone(),
+        )
+        .unwrap();
+        let validated = EnforcementConfig::from_yaml(&placement_fixture("enforcement.yaml"))
+            .unwrap()
+            .validate()
+            .unwrap();
+        let routing = tempfile::tempdir().unwrap();
+        if let Some(salt) = &routing_state_salt {
+            seed_routing_state_salt(routing.path(), salt);
+        }
+        let store = Arc::new(RoutingStateStore::open(routing.path(), Default::default()).unwrap());
+        if let Some(salt) = &routing_state_salt {
+            assert_eq!(store.salt(), salt, "the store keeps the seeded salt");
+        }
+        let router = RoutingApiState::from_validated(&validated, AUTH_ENV, Some(store), None)
+            .unwrap()
+            .with_placement(placement)
+            .router();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/placement/decision",
+            listener.local_addr().unwrap()
+        );
+        Self {
+            url,
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            server: RoutingApiServer::start(listener, router),
+            writer,
+            _ledger: ledger,
+            _routing: routing,
+        }
+    }
+
+    async fn shutdown(self) {
+        drop(self.client);
+        self.server.shutdown(Duration::from_secs(2)).await.unwrap();
+        self.writer.shutdown(Duration::from_secs(2)).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn reference_calls_and_live_responses_conform_to_the_placement_schema() {
-    std::env::set_var(AUTH_ENV, AUTH);
     let document = schema("placement-decision-v1.schema.json");
     let root = compile(&document);
     let request_schema = definition(&document, "placementRequest");
     let response_schema = definition(&document, "placementResponse");
     let error_schema = definition(&document, "errorResponse");
 
-    let policy = PolicyBundle::from_yaml(&placement_fixture("policy.yaml")).unwrap();
-    let registry = Registry::from_json(&placement_fixture("registry.json")).unwrap();
-    let registry_digest = format!(
-        "sha256:{:x}",
-        Sha256::digest(placement_fixture("registry.json").as_bytes())
-    );
-    let owned_costs =
-        load_owned_cost_catalog(Some(&placement_fixture("tco.yaml")), None, &registry).unwrap();
-    let ledger = tempfile::tempdir().unwrap();
-    let writer = spawn_managed_writer(ManagedWriterOptions {
-        directory: ledger.path().to_path_buf(),
-        policy_digest: policy.digest().to_owned(),
-        registry_digest: registry_digest.clone(),
-        attribution_digest: None,
-        owned_cost_digest: Some(owned_costs.normalized_digest().to_owned()),
-        passive_profile_digest: None,
-        passive_input_digest: None,
-        segment_bytes: 1024 * 1024,
-        max_segments: 8,
-        queue_capacity: 1024,
-    })
-    .unwrap();
-    let placement = PlacementContext::new(
-        Arc::new(policy),
-        Arc::new(registry),
-        registry_digest,
-        QualityFloors::default(),
-        owned_costs,
-        writer.clone(),
-    )
-    .unwrap();
-    let validated = EnforcementConfig::from_yaml(&placement_fixture("enforcement.yaml"))
-        .unwrap()
-        .validate()
-        .unwrap();
-    let routing = tempfile::tempdir().unwrap();
-    let store = Arc::new(RoutingStateStore::open(routing.path(), Default::default()).unwrap());
-    let router = RoutingApiState::from_validated(&validated, AUTH_ENV, Some(store), None)
-        .unwrap()
-        .with_placement(placement)
-        .router();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "http://{}/v1/placement/decision",
-        listener.local_addr().unwrap()
-    );
-    let server = RoutingApiServer::start(listener, router);
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let live = LivePlacement::start(None).await;
+    let (client, url) = (&live.client, live.url.as_str());
 
     let fixture: Value =
         serde_json::from_str(&placement_fixture("envoy-litellm-tack.json")).unwrap();
@@ -225,7 +283,7 @@ async fn reference_calls_and_live_responses_conform_to_the_placement_schema() {
         assert_valid(&request_schema, &body);
         assert_valid(&root, &body);
 
-        let (status, response) = post(&client, &url, &body).await;
+        let (status, response) = post(client, url, &body).await;
         assert_eq!(status, 200, "{body} -> {response}");
         assert_valid(&response_schema, &response);
         assert_valid(&root, &response);
@@ -248,14 +306,101 @@ async fn reference_calls_and_live_responses_conform_to_the_placement_schema() {
     let mut content = reference_request(&fixture, &calls[0]);
     content["prompt"] = json!("redacted");
     assert_invalid(&request_schema, &content);
-    let (status, response) = post(&client, &url, &content).await;
+    let (status, response) = post(client, url, &content).await;
     assert_eq!(status, 400);
     assert_eq!(response, json!({ "error": "invalid_request" }));
     assert_valid(&error_schema, &response);
 
-    drop(client);
-    server.shutdown(Duration::from_secs(2)).await.unwrap();
-    writer.shutdown(Duration::from_secs(2)).await.unwrap();
+    live.shutdown().await;
+}
+
+fn golden_vectors() -> Value {
+    serde_json::from_slice(
+        &std::fs::read(workspace_root().join("schemas/golden/placement-decision-v1.golden.json"))
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn decode_salt(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64, "golden salt is 32 bytes of hex");
+    let mut salt = [0u8; 32];
+    for (index, byte) in salt.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    salt
+}
+
+/// Every golden vector is schema-valid, and the live router returns each golden response exactly.
+/// The vectors run in order because a stage step depends on the prior steps of its task.
+#[tokio::test]
+async fn golden_vectors_conform_to_the_schema_and_match_the_live_placement_api() {
+    let document = schema("placement-decision-v1.schema.json");
+    let root = compile(&document);
+    let request_schema = definition(&document, "placementRequest");
+    let response_schema = definition(&document, "placementResponse");
+
+    let golden = golden_vectors();
+    assert_eq!(golden["golden"], "bowline-placement-decision-golden-v1");
+    assert_eq!(
+        golden["schema"],
+        "schemas/placement-decision-v1.schema.json"
+    );
+    assert_eq!(
+        golden["fixture_dir"],
+        "crates/bowline-gateway/tests/fixtures/placement"
+    );
+    let salt = decode_salt(golden["routing_state_salt_hex"].as_str().unwrap());
+    let vectors = golden["vectors"].as_array().unwrap();
+
+    let live = LivePlacement::start(Some(salt)).await;
+    let mut mismatches = Vec::new();
+    for vector in vectors {
+        let request = &vector["request"];
+        assert_valid(&request_schema, request);
+        assert_valid(&root, request);
+        if let Some(stage) = request.get("stage") {
+            assert_eq!(stage["route_id"], golden["stage_route_id"]);
+        }
+        let (status, response) = post(&live.client, &live.url, request).await;
+        if status != 200 || response != vector["response"] {
+            mismatches.push(format!(
+                "{}: live {status} {response} != golden {}",
+                vector["name"], vector["response"]
+            ));
+        }
+    }
+    live.shutdown().await;
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+    for vector in vectors {
+        let response = &vector["response"];
+        assert_valid(&response_schema, response);
+        assert_valid(&root, response);
+        assert_invalid(&request_schema, response);
+        assert_invalid(&response_schema, &vector["request"]);
+        assert_eq!(response["authority"], "advisory-only");
+    }
+
+    // The set covers a plain placement, a placement with a Tack-projected stage, and an
+    // unplaceable floor rejection.
+    let any = |predicate: &dyn Fn(&Value) -> bool| vectors.iter().any(predicate);
+    assert!(any(&|vector| vector["request"].get("stage").is_none()
+        && vector["response"]["stage_decision"].is_null()
+        && vector["response"]["recommended_supply_id"].is_string()));
+    assert!(any(&|vector| vector["tack"].is_object()
+        && vector["response"]["stage_decision"].is_object()
+        && vector["response"]["recommended_supply_id"].is_string()));
+    assert!(any(&|vector| vector["response"]["stage_decision"]
+        ["target"]
+        == "efficient"));
+    assert!(any(&|vector| vector["response"]["recommended_supply_id"]
+        .is_null()
+        && vector["response"]["unplaceable_reason"]
+            == "no-supply-clears-floor"));
+    assert!(any(&|vector| vector["response"]["stage_decision"]
+        ["policy_feasible"]
+        == false));
 }
 
 fn valid_request() -> Value {

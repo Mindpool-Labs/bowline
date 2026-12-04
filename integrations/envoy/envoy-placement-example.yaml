@@ -1,0 +1,115 @@
+# Synthetic reference configuration. It contains no credentials and is not a complete bootstrap.
+#
+# Call path:
+#
+#   client -> Envoy listener -> ext_authz HTTP filter -> placement bridge sidecar (loopback)
+#                                                         -> Bowline POST /v1/placement/decision
+#          <- advisory x-bowline-* request headers <------
+#   Envoy router -> the upstream that the operator's own route rules select
+#
+# Start Bowline's private advisory listener and the bridge on the same host or pod:
+#
+#   BOWLINE_PLACEMENT_AUTHORIZATION='<the listener Authorization value>' \
+#   python3 -m integrations.envoy.ext_proc_placement \
+#     --placement-url http://127.0.0.1:9471/v1/placement/decision \
+#     --listen-port 9472 --stage-route-id chat-stage
+#
+# The bridge answers 200 for every request that it handles and never denies one. It answers 503
+# when it is at its connection limit. `failure_mode_allow` keeps traffic flowing when the bridge
+# is down or at its limit. The filter sends headers only: `with_request_body` stays unset, so no
+# request body reaches the bridge.
+#
+# The decision is advisory-only. Bowline holds no dispatch authority on this path. The operator's
+# own route rules decide whether to read the advisory headers.
+#
+# Trust boundary: the `header_mutation` filter runs before `ext_authz` and removes every advisory
+# output header that a client supplies. A forged advisory header therefore cannot reach the
+# upstream when the bridge is down and `failure_mode_allow` lets the request continue. The removal
+# is an HTTP filter and not a route-level `request_headers_to_remove` list: the router applies a
+# route-level list after `ext_authz`, so that list would also remove the bridge's own headers.
+#
+# The bridge cannot tell a forged identity header (`x-bowline-app`, `x-bowline-team`, and the
+# other request headers) from a real one. Remove those at the edge too, or accept them only from a
+# trusted immediate peer.
+#
+# This file is not validated against a live Envoy process. Validate it against your Envoy version
+# with `envoy --mode validate` before use.
+static_resources:
+  listeners:
+    - name: inference_ingress
+      address:
+        socket_address: { address: 127.0.0.1, port_value: 10000 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: inference_ingress
+                route_config:
+                  name: inference_routes
+                  virtual_hosts:
+                    - name: inference
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/v1/" }
+                          route: { cluster: operator_inference_upstream }
+                http_filters:
+                  - name: envoy.filters.http.header_mutation
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+                      mutations:
+                        request_mutations:
+                          - remove: x-bowline-placement-status
+                          - remove: x-bowline-placement-error
+                          - remove: x-bowline-authority
+                          - remove: x-bowline-decision-id
+                          - remove: x-bowline-recommended-supply
+                          - remove: x-bowline-unplaceable-reason
+                          - remove: x-bowline-stage-target
+                          - remove: x-bowline-stage-reason
+                          - remove: x-bowline-stage-supply
+                          - remove: x-bowline-stage-policy-feasible
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      transport_api_version: V3
+                      failure_mode_allow: true
+                      allowed_headers:
+                        patterns:
+                          - exact: authorization
+                          - prefix: x-bowline-
+                      http_service:
+                        server_uri:
+                          uri: http://127.0.0.1:9472
+                          cluster: bowline_placement_bridge
+                          timeout: 1s
+                        authorization_response:
+                          allowed_upstream_headers:
+                            patterns:
+                              - prefix: x-bowline-
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    # The placement bridge sidecar. It is the only caller of Bowline's loopback placement listener.
+    - name: bowline_placement_bridge
+      type: STATIC
+      connect_timeout: 0.25s
+      load_assignment:
+        cluster_name: bowline_placement_bridge
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 9472 }
+    # The operator's existing inference upstream. Bowline does not change it.
+    - name: operator_inference_upstream
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: operator_inference_upstream
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 8080 }

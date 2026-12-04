@@ -1,0 +1,373 @@
+{
+  "_note": "Synthetic golden conformance vectors for POST /v1/placement/decision. The vectors run in order against one fresh routing state store. The policy, registry, owned-cost, and enforcement inputs are the files in fixture_dir. routing_state_salt_hex is a public test value that seeds the task reference key so that task_ref, state_digest, and decision_id are reproducible. Never use it in a deployment. The file contains no credentials, prompts, or responses.",
+  "golden": "bowline-placement-decision-golden-v1",
+  "schema": "schemas/placement-decision-v1.schema.json",
+  "fixture_dir": "crates/bowline-gateway/tests/fixtures/placement",
+  "stage_route_id": "chat-stage",
+  "routing_state_salt_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+  "vectors": [
+    {
+      "name": "plain-placement",
+      "description": "Placement without a stage. The lowest modeled cost supply that clears the mechanical floor is recommended.",
+      "tack": null,
+      "litellm": {
+        "call_type": "aembedding",
+        "metadata": {
+          "bowline": {
+            "route": "/v1/embeddings",
+            "app": "search-indexer",
+            "tags": [
+              "batch"
+            ],
+            "est_input_tokens": 50000,
+            "est_output_tokens": 0
+          }
+        },
+        "headers": {}
+      },
+      "envoy": {
+        "headers": {
+          ":path": "/v1/embeddings",
+          "x-bowline-app": "search-indexer",
+          "x-bowline-tags": "batch",
+          "x-bowline-est-input-tokens": "50000",
+          "x-bowline-est-output-tokens": "0"
+        }
+      },
+      "request": {
+        "schema_version": 1,
+        "workload": {
+          "route": "/v1/embeddings",
+          "app": "search-indexer",
+          "tags": [
+            "batch"
+          ]
+        },
+        "protocol": "embeddings",
+        "est_input_tokens": 50000,
+        "est_output_tokens": 0
+      },
+      "response": {
+        "schema_version": 1,
+        "decision_id": "sha256:fb29facee448625ca3cecfde4d9114f4aa5d6802f56ec1731b601a31bbf52629",
+        "policy_digest": "sha256:dbed79413b85b16955fb734b38c8468872898a7679792ae5a486be3fc8fd8523",
+        "registry_digest": "sha256:86147356c6861c55b4925826ec6f9a8376014274667b3e861a4c76ace4a6174f",
+        "task_class": "mechanical",
+        "floor": 0.3,
+        "feasible_supply_ids": [
+          "local/qwen",
+          "vpc/llama",
+          "public/mini",
+          "public/frontier"
+        ],
+        "recommended_supply_id": "public/mini",
+        "recommended_est_cost_usd": 0.005000000000000001,
+        "unplaceable_reason": null,
+        "stage_decision": null,
+        "authority": "advisory-only"
+      }
+    },
+    {
+      "name": "placement-with-tack-stage",
+      "description": "Placement plus stage routing in one call. A Tack triage-ci-v1 pack projected the test category to the test-failed signal. The stage keeps the capable target.",
+      "tack": {
+        "pack": "triage-ci-v1",
+        "category": "test"
+      },
+      "litellm": {
+        "call_type": "acompletion",
+        "metadata": {
+          "bowline": {
+            "route": "/v1/chat/completions",
+            "team": "payments",
+            "environment": "prod",
+            "est_input_tokens": 12000,
+            "est_output_tokens": 800
+          }
+        },
+        "headers": {
+          "x-bowline-task-id": "ci-triage-42",
+          "x-bowline-step-id": "1",
+          "x-bowline-agent-signals": "[\"test-failed\"]",
+          "x-bowline-context-tokens": "12000"
+        }
+      },
+      "envoy": {
+        "headers": {
+          ":path": "/v1/chat/completions",
+          "x-bowline-team": "payments",
+          "x-bowline-environment": "prod",
+          "x-bowline-est-input-tokens": "12000",
+          "x-bowline-est-output-tokens": "800",
+          "x-bowline-task-id": "ci-triage-42",
+          "x-bowline-step-id": "1",
+          "x-bowline-agent-signals": "[\"test-failed\"]",
+          "x-bowline-context-tokens": "12000"
+        }
+      },
+      "request": {
+        "schema_version": 1,
+        "workload": {
+          "route": "/v1/chat/completions",
+          "team": "payments",
+          "environment": "prod"
+        },
+        "protocol": "chat-completions",
+        "est_input_tokens": 12000,
+        "est_output_tokens": 800,
+        "stage": {
+          "route_id": "chat-stage",
+          "task_id": "ci-triage-42",
+          "step_id": 1,
+          "signals": [
+            "test-failed"
+          ],
+          "context_tokens": 12000
+        }
+      },
+      "response": {
+        "schema_version": 1,
+        "decision_id": "sha256:521d96a2ce6e87de1df25cb952d5395cd0b9a6a6e49ec6ab3d007c4f84bacbfe",
+        "policy_digest": "sha256:dbed79413b85b16955fb734b38c8468872898a7679792ae5a486be3fc8fd8523",
+        "registry_digest": "sha256:86147356c6861c55b4925826ec6f9a8376014274667b3e861a4c76ace4a6174f",
+        "task_class": "heavy-lifting",
+        "floor": 0.55,
+        "feasible_supply_ids": [
+          "local/qwen",
+          "vpc/llama",
+          "public/mini",
+          "public/frontier"
+        ],
+        "recommended_supply_id": "local/qwen",
+        "recommended_est_cost_usd": 0.00512,
+        "unplaceable_reason": null,
+        "stage_decision": {
+          "target": "capable",
+          "selected_supply_id": "public/frontier",
+          "policy_feasible": true,
+          "reason": "default-capable",
+          "state_digest": "sha256:8565c29628dfa6893e8a4464beaaa0f1cce7b126707484c8d36ce73dd138ae64",
+          "task_ref": "hmac-sha256:9877784f75fcdbc8375e3d7f7539f84db1333416b74aad1b446a50bb9a2a5a08"
+        },
+        "authority": "advisory-only"
+      }
+    },
+    {
+      "name": "placement-with-stage-progress",
+      "description": "The next step of the same task carries a harness-originated write signal. The stage selects the efficient target.",
+      "tack": null,
+      "litellm": {
+        "call_type": "acompletion",
+        "metadata": {
+          "bowline": {
+            "route": "/v1/chat/completions",
+            "team": "payments",
+            "environment": "prod",
+            "est_input_tokens": 12000,
+            "est_output_tokens": 800
+          }
+        },
+        "headers": {
+          "x-bowline-task-id": "ci-triage-42",
+          "x-bowline-step-id": "2",
+          "x-bowline-agent-signals": "[\"write\"]",
+          "x-bowline-context-tokens": "12000"
+        }
+      },
+      "envoy": {
+        "headers": {
+          ":path": "/v1/chat/completions",
+          "x-bowline-team": "payments",
+          "x-bowline-environment": "prod",
+          "x-bowline-est-input-tokens": "12000",
+          "x-bowline-est-output-tokens": "800",
+          "x-bowline-task-id": "ci-triage-42",
+          "x-bowline-step-id": "2",
+          "x-bowline-agent-signals": "[\"write\"]",
+          "x-bowline-context-tokens": "12000"
+        }
+      },
+      "request": {
+        "schema_version": 1,
+        "workload": {
+          "route": "/v1/chat/completions",
+          "team": "payments",
+          "environment": "prod"
+        },
+        "protocol": "chat-completions",
+        "est_input_tokens": 12000,
+        "est_output_tokens": 800,
+        "stage": {
+          "route_id": "chat-stage",
+          "task_id": "ci-triage-42",
+          "step_id": 2,
+          "signals": [
+            "write"
+          ],
+          "context_tokens": 12000
+        }
+      },
+      "response": {
+        "schema_version": 1,
+        "decision_id": "sha256:db70a8d9cfa1f14b480d87c14b311443ea7da83fdf1b247da02510bf5a1e33f9",
+        "policy_digest": "sha256:dbed79413b85b16955fb734b38c8468872898a7679792ae5a486be3fc8fd8523",
+        "registry_digest": "sha256:86147356c6861c55b4925826ec6f9a8376014274667b3e861a4c76ace4a6174f",
+        "task_class": "heavy-lifting",
+        "floor": 0.55,
+        "feasible_supply_ids": [
+          "local/qwen",
+          "vpc/llama",
+          "public/mini",
+          "public/frontier"
+        ],
+        "recommended_supply_id": "local/qwen",
+        "recommended_est_cost_usd": 0.00512,
+        "unplaceable_reason": null,
+        "stage_decision": {
+          "target": "efficient",
+          "selected_supply_id": "local/qwen",
+          "policy_feasible": true,
+          "reason": "recent-progress",
+          "state_digest": "sha256:27129ce1726839c2c535aa27bddcb3fefe4158f416c5df7d1bcf936dc229aea3",
+          "task_ref": "hmac-sha256:9877784f75fcdbc8375e3d7f7539f84db1333416b74aad1b446a50bb9a2a5a08"
+        },
+        "authority": "advisory-only"
+      }
+    },
+    {
+      "name": "unplaceable-floor-rejection",
+      "description": "No policy-feasible supply clears the judgment floor. The response has no recommendation and names the reason.",
+      "tack": null,
+      "litellm": {
+        "call_type": "aresponses",
+        "metadata": {
+          "bowline": {
+            "route": "/v1/responses",
+            "app": "billing-agent",
+            "cost_center": "cc-1042",
+            "est_input_tokens": 4000,
+            "est_output_tokens": 1000
+          }
+        },
+        "headers": {}
+      },
+      "envoy": {
+        "headers": {
+          ":path": "/v1/responses",
+          "x-bowline-app": "billing-agent",
+          "x-bowline-cost-center": "cc-1042",
+          "x-bowline-est-input-tokens": "4000",
+          "x-bowline-est-output-tokens": "1000"
+        }
+      },
+      "request": {
+        "schema_version": 1,
+        "workload": {
+          "route": "/v1/responses",
+          "app": "billing-agent",
+          "cost_center": "cc-1042"
+        },
+        "protocol": "responses",
+        "est_input_tokens": 4000,
+        "est_output_tokens": 1000
+      },
+      "response": {
+        "schema_version": 1,
+        "decision_id": "sha256:ff334ba648490f3e78c4d7bf304c1677890b8fb9879b861603e68fa71be6d240",
+        "policy_digest": "sha256:dbed79413b85b16955fb734b38c8468872898a7679792ae5a486be3fc8fd8523",
+        "registry_digest": "sha256:86147356c6861c55b4925826ec6f9a8376014274667b3e861a4c76ace4a6174f",
+        "task_class": "judgment",
+        "floor": 0.85,
+        "feasible_supply_ids": [
+          "local/qwen",
+          "vpc/llama"
+        ],
+        "recommended_supply_id": null,
+        "recommended_est_cost_usd": null,
+        "unplaceable_reason": "no-supply-clears-floor",
+        "stage_decision": null,
+        "authority": "advisory-only"
+      }
+    },
+    {
+      "name": "unplaceable-with-infeasible-stage",
+      "description": "An unplaceable workload with a stage. The policy does not allow the stage supply, so policy_feasible is false and the caller must not dispatch it.",
+      "tack": {
+        "pack": "triage-ci-v1",
+        "category": "build"
+      },
+      "litellm": {
+        "call_type": "acompletion",
+        "metadata": {
+          "bowline": {
+            "route": "/v1/chat/completions",
+            "app": "billing-agent",
+            "est_input_tokens": 12000,
+            "est_output_tokens": 800
+          }
+        },
+        "headers": {
+          "x-bowline-task-id": "ci-triage-44",
+          "x-bowline-step-id": "1",
+          "x-bowline-agent-signals": "[\"test-failed\"]",
+          "x-bowline-context-tokens": "12000"
+        }
+      },
+      "envoy": {
+        "headers": {
+          ":path": "/v1/chat/completions",
+          "x-bowline-app": "billing-agent",
+          "x-bowline-est-input-tokens": "12000",
+          "x-bowline-est-output-tokens": "800",
+          "x-bowline-task-id": "ci-triage-44",
+          "x-bowline-step-id": "1",
+          "x-bowline-agent-signals": "[\"test-failed\"]",
+          "x-bowline-context-tokens": "12000"
+        }
+      },
+      "request": {
+        "schema_version": 1,
+        "workload": {
+          "route": "/v1/chat/completions",
+          "app": "billing-agent"
+        },
+        "protocol": "chat-completions",
+        "est_input_tokens": 12000,
+        "est_output_tokens": 800,
+        "stage": {
+          "route_id": "chat-stage",
+          "task_id": "ci-triage-44",
+          "step_id": 1,
+          "signals": [
+            "test-failed"
+          ],
+          "context_tokens": 12000
+        }
+      },
+      "response": {
+        "schema_version": 1,
+        "decision_id": "sha256:04ce9f20c311c91cdd7eb72d6838bc782d9eb6676df27595671f437f8f22affa",
+        "policy_digest": "sha256:dbed79413b85b16955fb734b38c8468872898a7679792ae5a486be3fc8fd8523",
+        "registry_digest": "sha256:86147356c6861c55b4925826ec6f9a8376014274667b3e861a4c76ace4a6174f",
+        "task_class": "judgment",
+        "floor": 0.85,
+        "feasible_supply_ids": [
+          "local/qwen",
+          "vpc/llama"
+        ],
+        "recommended_supply_id": null,
+        "recommended_est_cost_usd": null,
+        "unplaceable_reason": "no-supply-clears-floor",
+        "stage_decision": {
+          "target": "capable",
+          "selected_supply_id": "public/frontier",
+          "policy_feasible": false,
+          "reason": "default-capable",
+          "state_digest": "sha256:63c4469102a6877a88670a733003ccccc37f0984c0fbf08d3bd24af1d1511afe",
+          "task_ref": "hmac-sha256:c9aaf0a76ab6bce9ecaa127c7cc024ceea6d554345050ae846c4c0f43f6f0ee0"
+        },
+        "authority": "advisory-only"
+      }
+    }
+  ]
+}
