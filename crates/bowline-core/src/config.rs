@@ -29,6 +29,12 @@ pub const MAX_PROMOTION_APPROVAL_MAX_AGE_SECONDS: u64 = 31_536_000;
 pub struct Config {
     pub listen: String,
     pub upstream: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_ca_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_client_cert_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_client_key_file: Option<PathBuf>,
     #[serde(default)]
     pub actual_supply_id: String,
     pub policy_bundle: PathBuf,
@@ -449,6 +455,17 @@ impl Config {
                 "upstream",
                 "must be a valid HTTP(S) URL",
             ));
+        }
+        if self.upstream_client_cert_file.is_some() != self.upstream_client_key_file.is_some() {
+            return Err(ConfigError::invalid(
+                "upstream_client_cert_file",
+                "must be set together with upstream_client_key_file",
+            ));
+        }
+        if upstream.scheme() != "https"
+            && (self.upstream_ca_file.is_some() || self.upstream_client_cert_file.is_some())
+        {
+            return Err(ConfigError::invalid("upstream", "TLS files require HTTPS"));
         }
         if !upstream.username().is_empty() || upstream.password().is_some() {
             return Err(ConfigError::invalid(
@@ -1321,6 +1338,27 @@ mod tests {
         ] {
             assert!(Config::from_yaml(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn upstream_tls_requires_https_and_a_complete_identity() {
+        let https = valid_yaml().replace("http://", "https://");
+        let cert = "upstream_client_cert_file: client.pem";
+        let key = "upstream_client_key_file: client.key";
+        for option in [cert, key] {
+            let config = Config::from_yaml(&format!("{https}\n{option}")).unwrap();
+            assert!(config.validate().is_err());
+        }
+        Config::from_yaml(&format!("{https}\n{cert}\n{key}"))
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert!(
+            Config::from_yaml(&format!("{}\nupstream_ca_file: roots.pem", valid_yaml()))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

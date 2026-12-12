@@ -1,0 +1,25 @@
+{{- $tls := .Values.gateway.upstreamTls }}
+{{- if hasKey .Values.tls "enabled" }}
+{{- fail "tls.enabled is unsupported; HTTPS is mandatory" }}
+{{- end }}
+{{- if and $tls.mtlsEnabled (empty (trim (default "" $tls.clientSecretName))) }}
+{{- fail "gateway.upstreamTls.clientSecretName is required for mTLS" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bowline-runtime
+data:
+  bowline.yaml: |
+    listen: 0.0.0.0:8080
+    upstream: https://ballast-pool:{{ .Values.ballast.port }}
+    upstream_ca_file: /tls/ca/ca.crt
+    {{- if $tls.mtlsEnabled }}
+    upstream_client_cert_file: /tls/client/tls.crt
+    upstream_client_key_file: /tls/client/tls.key
+    {{- end }}
+    actual_supply_id: {{ .Values.gateway.actualSupplyId | quote }}
+    policy_bundle: /config/static/default.yaml
+    registry_feed: /config/static/feed.json
+    ledger_dir: /evidence
+    trusted_proxy_cidrs: {{ .Values.gateway.trustedProxyCidrs | toJson }}

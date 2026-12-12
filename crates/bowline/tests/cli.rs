@@ -2180,6 +2180,37 @@ fn report_rejects_owned_cost_digest_mismatch_but_allows_legacy_unbound() {
 }
 
 #[test]
+fn preflight_invalid_upstream_tls_preserves_json_checks() {
+    let dir = tempdir("preflight-tls");
+    let config = dir.join("gateway.yaml");
+    fs::write(
+        &config,
+        "listen: 127.0.0.1:8080
+upstream: https://127.0.0.1:9
+upstream_ca_file: invalid.pem
+actual_supply_id: baseline
+policy_bundle: policy.yaml
+registry_feed: feed.json
+ledger_dir: ledger",
+    )
+    .unwrap();
+    fs::write(dir.join("invalid.pem"), "invalid").unwrap();
+    let output = bowline()
+        .args(["preflight", "--config"])
+        .arg(config)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks[0]["status"], "pass");
+    assert!(checks
+        .iter()
+        .any(|c| c["id"] == "upstream-tls" && c["status"] == "fail"));
+}
+
+#[test]
 fn preflight_invalid_config_emits_stable_json_without_authorization() {
     let dir = tempdir("preflight-invalid");
     let root = bowline_root();

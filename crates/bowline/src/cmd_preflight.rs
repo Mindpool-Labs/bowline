@@ -87,7 +87,7 @@ pub fn run(args: Args) -> anyhow::Result<ExitCode> {
             return emit(args.json, checks);
         }
     };
-    resolve_config_paths(&mut config, &config_path);
+    crate::cmd_serve::resolve_config_paths(&mut config, &config_path);
     if let Err(error) = config.validate() {
         checks.push(fail(
             "config",
@@ -248,7 +248,18 @@ pub fn run(args: Args) -> anyhow::Result<ExitCode> {
         )),
     }
 
-    let models = runtime.block_on(probe_upstream_models(&client, &config));
+    let upstream = match bowline_gateway::proxy::upstream_client(&config) {
+        Ok(client) => client,
+        Err(error) => {
+            checks.push(fail(
+                "upstream-tls",
+                error.to_string(),
+                "check upstream CA, client certificate and key files",
+            ));
+            return emit(args.json, checks);
+        }
+    };
+    let models = runtime.block_on(probe_upstream_models(&upstream, &config));
     match &models {
         Ok(models) => checks.push(pass(
             "upstream-models",
@@ -382,20 +393,6 @@ fn load_registry(path: &Path) -> anyhow::Result<(Registry, String)> {
         .with_context(|| format!("failed to read registry feed {}", path.display()))?;
     let registry = Registry::from_json(&source).context("failed to parse registry feed")?;
     Ok((registry, source))
-}
-
-fn resolve_config_paths(config: &mut Config, config_path: &Path) {
-    let Some(base) = config_path.parent() else {
-        return;
-    };
-    config.policy_bundle = resolve_path(base, &config.policy_bundle);
-    config.registry_feed = resolve_path(base, &config.registry_feed);
-    config.ledger_dir = resolve_path(base, &config.ledger_dir);
-    config.tco = config.tco.as_ref().map(|path| resolve_path(base, path));
-    config.enforcement = config
-        .enforcement
-        .as_ref()
-        .map(|path| resolve_path(base, path));
 }
 
 async fn preflight_enforcement(
@@ -577,14 +574,6 @@ fn current_time_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
-}
-
-fn resolve_path(base: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
 }
 
 fn probe_ledger(directory: &Path) -> anyhow::Result<()> {

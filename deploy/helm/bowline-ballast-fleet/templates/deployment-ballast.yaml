@@ -1,0 +1,139 @@
+{{- $b := .Values.ballast }}
+{{- $tracks := dict "primary" $b }}
+{{- if .Values.canary.enabled }}
+{{- $_ := set $tracks "canary" .Values.canary }}
+{{- end }}
+{{- range $track, $pool := $tracks }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ballast-{{ $track }}
+spec:
+  {{- if or (ne $track "primary") (not $.Values.keda.enabled) }}
+  replicas: {{ $pool.replicas }}
+  {{- end }}
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app.kubernetes.io/name: ballast-pool, track: {{ $track }}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: ballast-pool, track: {{ $track }}}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-ballast.yaml") $ | sha256sum }}
+    spec:
+      serviceAccountName: ballast-pool
+      {{- include "fleet.pod" $ | nindent 6 }}
+      terminationGracePeriodSeconds: 90
+      {{- with $b.runtimeClassName }}
+      runtimeClassName: {{ . | quote }}
+      {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: ballast-pool, track: {{ $track }}}
+      initContainers:
+        - name: stage-secrets
+          image: {{ $b.stageImage | quote }}
+          {{- include "fleet.container" $ | nindent 10 }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              umask 077
+              for file in tls.crt tls.key metrics.token issuers.json{{ if $.Values.gateway.upstreamTls.mtlsEnabled }} client-ca.crt{{ end }}; do
+                cat "/source/$file" > "/run/ballast/$file"
+                chmod 0600 "/run/ballast/$file"
+              done
+          volumeMounts:
+            - {name: source, mountPath: /source, readOnly: true}
+            - {name: staged, mountPath: /run/ballast}
+      containers:
+        - name: inference-backend
+          image: {{ $b.backend.image | quote }}
+          command: ["vllm"]
+          args: ["serve", "/models/weights", "--served-model-name", {{ $b.backend.modelId | quote }}, "--host", "127.0.0.1", "--port", "8000"]
+          {{- include "fleet.container" $ | nindent 10 }}
+          env:
+            - {name: HOME, value: /tmp}
+            - {name: HF_HUB_OFFLINE, value: "1"}
+          resources: {{- toYaml $b.backend.resources | nindent 12 }}
+          volumeMounts:
+            - {name: weights, mountPath: /models/weights, readOnly: true}
+            - {name: backend-scratch, mountPath: /tmp}
+        - name: ballast
+          image: {{ $pool.image | quote }}
+          args: ["serve", "--config", "/etc/ballast/ballast.toml"]
+          {{- include "fleet.container" $ | nindent 10 }}
+          ports:
+            - {name: upstream, containerPort: {{ $b.port }}}
+            - {name: probe, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /readyz, port: probe}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: probe}
+          lifecycle:
+            preStop:
+              exec:
+                command: {{ $b.preStopCommand | toJson }}
+          resources: {{- toYaml $b.resources | nindent 12 }}
+          volumeMounts:
+            - {name: runtime, mountPath: /etc/ballast, readOnly: true}
+            - {name: scratch, mountPath: /tmp}
+            - {name: staged, mountPath: /run/ballast, readOnly: true}
+            - {name: weights, mountPath: /models/weights, readOnly: true}
+            {{- if $b.restrictions.configMapName }}
+            - {name: restrictions, mountPath: /restrictions, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: runtime
+          configMap: {name: ballast-runtime}
+        - name: scratch
+          emptyDir: {medium: Memory, sizeLimit: {{ $b.scratchSize | quote }}}
+        - name: backend-scratch
+          emptyDir: {medium: Memory, sizeLimit: {{ $b.scratchSize | quote }}}
+        - name: weights
+          persistentVolumeClaim:
+            claimName: {{ $b.backend.weightsClaim | quote }}
+            readOnly: true
+        - name: staged
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}
+        - name: source
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ $.Values.tls.serverSecret | quote }}
+                  items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+              - secret:
+                  name: {{ $b.credentialsSecret | quote }}
+                  items: [{key: metrics.token, path: metrics.token}, {key: issuers.json, path: issuers.json}]
+              {{- if $.Values.gateway.upstreamTls.mtlsEnabled }}
+              - secret:
+                  name: {{ $.Values.tls.caSecret | quote }}
+                  items: [{key: ca.crt, path: client-ca.crt}]
+              {{- end }}
+        {{- with $b.restrictions.configMapName }}
+        - name: restrictions
+          configMap:
+            name: {{ . | quote }}
+        {{- end }}
+{{- $replicas := $pool.replicas }}
+{{- if and (eq $track "primary") $.Values.keda.enabled }}
+{{- $replicas = $.Values.keda.minReplicaCount }}
+{{- end }}
+{{- if ge (int $replicas) 2 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ballast-{{ $track }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: ballast-pool, track: {{ $track }}}
+{{- end }}
+{{- end }}

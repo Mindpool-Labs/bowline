@@ -256,6 +256,9 @@ routes:
         Config {
             listen: unused_address().to_string(),
             upstream: upstream.into(),
+            upstream_ca_file: None,
+            upstream_client_cert_file: None,
+            upstream_client_key_file: None,
             actual_supply_id: "baseline".into(),
             policy_bundle: self.root.join("policy.yaml"),
             registry_feed: self.root.join("registry.json"),

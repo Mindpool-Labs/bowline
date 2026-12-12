@@ -43,6 +43,9 @@ async fn five_thousand_requests_leave_reconcilable_durable_evidence() {
     let config = Config {
         listen: "127.0.0.1:0".to_string(),
         upstream: upstream.base_url.clone(),
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: "openai/gpt-5-mini".to_string(),
         policy_bundle: "unused-policy.yaml".into(),
         registry_feed: "unused-registry.json".into(),

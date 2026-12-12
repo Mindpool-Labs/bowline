@@ -927,6 +927,9 @@ async fn startup_paths_reject_each_sealed_provenance_mutation_before_probe_or_bi
             let config = Config {
                 listen,
                 upstream: "http://127.0.0.1:9".into(),
+                upstream_ca_file: None,
+                upstream_client_cert_file: None,
+                upstream_client_key_file: None,
                 actual_supply_id: ACTUAL_SUPPLY.into(),
                 policy_bundle: policy_path,
                 registry_feed: registry_path,

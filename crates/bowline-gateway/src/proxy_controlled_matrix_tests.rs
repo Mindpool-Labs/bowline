@@ -1039,6 +1039,9 @@ fn parity_config(upstream: &str, root: &std::path::Path) -> Config {
     Config {
         listen: "127.0.0.1:0".into(),
         upstream: upstream.into(),
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: "baseline".into(),
         policy_bundle: root.join("policy.yaml"),
         registry_feed: root.join("registry.json"),

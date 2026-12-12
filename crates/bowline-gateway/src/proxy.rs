@@ -502,6 +502,88 @@ fn placement_context(
     .context("placement inputs do not match the managed writer run")
 }
 
+fn upstream_builder(runtime: &RuntimeConfig) -> reqwest::ClientBuilder {
+    // Keep compression disabled so upstream bytes pass through verbatim.
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(runtime.connect_timeout())
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+// PEM readers can skip unrelated blocks. Reject mixed files and trailing garbage.
+fn read_certificates(path: &std::path::Path) -> anyhow::Result<String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+
+    let pem = fs::read_to_string(path)?;
+    let mut rest = pem.trim();
+    anyhow::ensure!(!rest.is_empty(), "empty certificate file");
+    while !rest.is_empty() {
+        let body = rest
+            .strip_prefix("-----BEGIN CERTIFICATE-----")
+            .context("expected certificate")?;
+        let (block, tail) = body
+            .split_once("-----END CERTIFICATE-----")
+            .context("unterminated certificate")?;
+        anyhow::ensure!(!block.contains("-----"), "invalid certificate block");
+        // Check every certificate, including intermediates that the identity
+        // builder would otherwise send as opaque bytes.
+        let der = CertificateDer::from_pem_slice(&rest.as_bytes()[..rest.len() - tail.len()])?;
+        rustls::server::ParsedCertificate::try_from(&der)?;
+        rest = tail.trim_start();
+    }
+    Ok(pem)
+}
+
+fn use_builtin_roots(config: &Config) -> bool {
+    config.upstream_ca_file.is_none()
+}
+
+/// Use only for the configured upstream. Local probes and actuators have separate clients.
+pub fn upstream_client(config: &Config) -> anyhow::Result<reqwest::Client> {
+    let mut builder =
+        upstream_builder(&config.runtime).tls_built_in_root_certs(use_builtin_roots(config));
+    if let Some(path) = &config.upstream_ca_file {
+        let pem = read_certificates(path).context("invalid upstream_ca_file")?;
+        let roots = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
+            .context("invalid upstream_ca_file")?;
+        anyhow::ensure!(!roots.is_empty(), "no certificates in upstream_ca_file");
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
+    }
+    match (
+        &config.upstream_client_cert_file,
+        &config.upstream_client_key_file,
+    ) {
+        (Some(cert), Some(key)) => {
+            let mut pem = read_certificates(cert).context("invalid upstream_client_cert_file")?;
+            let key = fs::read_to_string(key).context("cannot read upstream_client_key_file")?;
+            let key = key.trim();
+            anyhow::ensure!(
+                ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"]
+                    .iter()
+                    .any(|label| {
+                        key.strip_prefix(&format!("-----BEGIN {label}-----"))
+                            .and_then(|body| body.strip_suffix(&format!("-----END {label}-----")))
+                            .is_some_and(|body| !body.contains("-----"))
+                    }),
+                "invalid upstream_client_key_file"
+            );
+            pem.push('\n');
+            pem.push_str(key);
+            builder = builder.identity(
+                reqwest::Identity::from_pem(pem.as_bytes())
+                    .context("invalid upstream client identity")?,
+            );
+        }
+        (None, None) => {}
+        _ => anyhow::bail!("upstream client certificate and key must be set together"),
+    }
+    builder
+        .build()
+        .context("failed to build upstream HTTP client")
+}
+
 impl GatewayState {
     /// With routing enforcement, the listener serves stage routing and, when a managed writer is
     /// active, placement. Without routing enforcement, it serves placement only, and a managed
@@ -544,12 +626,14 @@ impl GatewayState {
         ];
         let state = Self::build_base(
             upstream_base.into(),
+            upstream_builder(&runtime)
+                .build()
+                .expect("default upstream client"),
             trusted_proxy_cidrs,
             &runtime,
             false,
             false,
-        )
-        .expect("default reqwest client configuration is valid");
+        );
         let active = GatewayRuntime::build(None, None, deps)
             .expect("default gateway dependencies are valid");
         state.replace_runtime(Some(Arc::new(active)));
@@ -557,16 +641,7 @@ impl GatewayState {
     }
 
     pub fn from_config(config: &Config, deps: GatewayDeps) -> anyhow::Result<Self> {
-        let state = Self::build_base(
-            config.upstream.clone(),
-            config.trusted_proxy_cidrs.clone(),
-            &config.runtime,
-            config.enforcement.is_some(),
-            matches!(
-                config.state_backend.as_ref(),
-                Some(StateBackendConfig::FileLease { .. })
-            ),
-        )?;
+        let state = Self::standby(config)?;
         let active = GatewayRuntime::build(
             Some(config.actual_supply_id.clone()),
             config.attribution.clone(),
@@ -577,8 +652,9 @@ impl GatewayState {
     }
 
     pub fn standby(config: &Config) -> anyhow::Result<Self> {
-        Self::build_base(
+        Ok(Self::build_base(
             config.upstream.clone(),
+            upstream_client(config)?,
             config.trusted_proxy_cidrs.clone(),
             &config.runtime,
             config.enforcement.is_some(),
@@ -586,24 +662,20 @@ impl GatewayState {
                 config.state_backend.as_ref(),
                 Some(StateBackendConfig::FileLease { .. })
             ),
-        )
+        ))
     }
 
     fn build_base(
         upstream_base: String,
+        client: reqwest::Client,
         trusted_proxy_cidrs: Vec<ipnet::IpNet>,
         runtime: &RuntimeConfig,
         controlled_configured: bool,
         file_lease_mode: bool,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         let upstream_identity = endpoint_identity(&upstream_base);
-        Ok(Self {
-            // Invariant: reqwest has no compression features, so bytes pass through verbatim; do not add gzip/brotli features.
-            client: reqwest::Client::builder()
-                .connect_timeout(runtime.connect_timeout())
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .context("failed to build upstream HTTP client")?,
+        Self {
+            client,
             upstream_base: upstream_base.trim_end_matches('/').to_string(),
             upstream_identity,
             trusted_proxy_cidrs,
@@ -613,7 +685,7 @@ impl GatewayState {
             controlled_configured,
             serving_status: file_lease_mode.then(crate::supervisor::ServingStatus::standby),
             runtime: Arc::new(RwLock::new(None)),
-        })
+        }
     }
 
     fn replace_runtime(&self, runtime: Option<Arc<GatewayRuntime>>) {
@@ -3649,6 +3721,104 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn upstream_tls_custom_ca_replaces_builtin_roots() {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::io::{Read, Write};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("roots.pem");
+        let mut config = Config::from_yaml(
+            "listen: 127.0.0.1:8080
+upstream: https://localhost
+actual_supply_id: baseline
+policy_bundle: policy.yaml
+registry_feed: feed.json
+ledger_dir: ledger",
+        )
+        .unwrap();
+        assert!(use_builtin_roots(&config));
+        config.upstream_ca_file = Some(path.clone());
+        assert!(!use_builtin_roots(&config));
+
+        let server = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let other = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![server.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(server.key_pair.serialize_der()).into(),
+            )
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let task = tokio::task::spawn_blocking(move || {
+            let tls = Arc::new(tls);
+            for trusted in [true, false] {
+                let (socket, _) = listener.accept().unwrap();
+                let conn = rustls::ServerConnection::new(tls.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, socket);
+                let result = stream.read(&mut [0; 4096]);
+                if trusted {
+                    assert!(result.unwrap() > 0);
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        });
+        fs::write(&path, server.cert.pem()).unwrap();
+        assert!(upstream_client(&config)
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        fs::write(&path, other.cert.pem()).unwrap();
+        assert!(upstream_client(&config)
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap_err()
+            .is_connect());
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn upstream_tls_rejects_missing_empty_and_invalid_files_at_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("invalid.pem");
+        let mut config = Config::from_yaml(
+            "listen: 127.0.0.1:8080
+upstream: https://example.test
+actual_supply_id: baseline
+policy_bundle: policy.yaml
+registry_feed: feed.json
+ledger_dir: ledger",
+        )
+        .unwrap();
+        assert!(GatewayState::standby(&config).is_ok());
+        config.upstream_ca_file = Some(path.clone());
+        assert!(GatewayState::standby(&config).is_err());
+        for pem in [
+            "",
+            "invalid",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+        ] {
+            fs::write(&path, pem).unwrap();
+            assert!(GatewayState::standby(&config).is_err());
+        }
+        config.upstream_ca_file = None;
+        config.upstream_client_cert_file = Some(path.clone());
+        config.upstream_client_key_file = Some(path);
+        assert!(GatewayState::standby(&config).is_err());
+    }
+
     #[test]
     fn configured_enforcement_with_corrupt_legacy_observation_evidence_refuses_startup() {
         let root = tempfile::tempdir().unwrap();
@@ -3681,6 +3851,9 @@ rules:
         let config = Config {
             listen: "127.0.0.1:0".into(),
             upstream: "http://127.0.0.1:9".into(),
+            upstream_ca_file: None,
+            upstream_client_cert_file: None,
+            upstream_client_key_file: None,
             actual_supply_id: "baseline".into(),
             policy_bundle: policy_path,
             registry_feed: registry_path,
@@ -3922,6 +4095,9 @@ routes:
         let config = Config {
             listen: "127.0.0.1:0".into(),
             upstream: "http://127.0.0.1:9".into(),
+            upstream_ca_file: None,
+            upstream_client_cert_file: None,
+            upstream_client_key_file: None,
             actual_supply_id: "baseline".into(),
             policy_bundle: root.path().join("unused-policy.yaml"),
             registry_feed: root.path().join("unused-registry.json"),
@@ -4830,6 +5006,9 @@ routes:
         let config = |listen: SocketAddr, routing_listen: SocketAddr| Config {
             listen: listen.to_string(),
             upstream: "http://127.0.0.1:9".into(),
+            upstream_ca_file: None,
+            upstream_client_cert_file: None,
+            upstream_client_key_file: None,
             actual_supply_id: "baseline".into(),
             policy_bundle: policy.clone(),
             registry_feed: registry.clone(),
@@ -5011,6 +5190,9 @@ routes:
         let config = Config {
             listen: "127.0.0.1:0".into(),
             upstream: "http://127.0.0.1:9".into(),
+            upstream_ca_file: None,
+            upstream_client_cert_file: None,
+            upstream_client_key_file: None,
             actual_supply_id: "baseline".into(),
             policy_bundle: policy,
             registry_feed: registry,
@@ -5168,6 +5350,9 @@ routes:
         let config = Config {
             listen: "127.0.0.1:0".into(),
             upstream: "http://127.0.0.1:9".into(),
+            upstream_ca_file: None,
+            upstream_client_cert_file: None,
+            upstream_client_key_file: None,
             actual_supply_id: "baseline".into(),
             policy_bundle: policy,
             registry_feed: registry,

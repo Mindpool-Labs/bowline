@@ -160,6 +160,9 @@ async fn spawn_gateway_with_shadow(
     let config = Config {
         listen: addr.to_string(),
         upstream,
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: "openai/gpt-5-mini".to_string(),
         policy_bundle: policy_path.to_path_buf(),
         registry_feed: registry_path.to_path_buf(),

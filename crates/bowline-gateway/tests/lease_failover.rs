@@ -215,6 +215,9 @@ fn file_config(
     Config {
         listen: listen.to_string(),
         upstream: format!("http://{upstream}"),
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: "public/test".into(),
         policy_bundle: "unused-policy.yaml".into(),
         registry_feed: "unused-registry.json".into(),

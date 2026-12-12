@@ -102,11 +102,21 @@ pub(crate) fn absolute_config_path(path: &Path) -> anyhow::Result<PathBuf> {
     }
 }
 
-fn resolve_config_paths(config: &mut Config, config_path: &Path) {
+pub(crate) fn resolve_config_paths(config: &mut Config, config_path: &Path) {
     let Some(base) = config_path.parent() else {
         return;
     };
 
+    for path in [
+        &mut config.upstream_ca_file,
+        &mut config.upstream_client_cert_file,
+        &mut config.upstream_client_key_file,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *path = resolve_path(base, path);
+    }
     config.policy_bundle = resolve_path(base, &config.policy_bundle);
     config.registry_feed = resolve_path(base, &config.registry_feed);
     config.ledger_dir = resolve_path(base, &config.ledger_dir);

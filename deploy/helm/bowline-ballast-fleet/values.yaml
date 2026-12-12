@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+gateway:
+  image: registry.example/bowline:0.1.0
+  actualSupplyId: replace/with-registry-entry
+  staticConfigMap: bowline-static
+  evidenceClaim: bowline-evidence
+  trustedProxyCidrs: ["127.0.0.1/32"]
+  upstreamTls:
+    mtlsEnabled: true
+    clientSecretName: bowline-client
+  ingress:
+    allowedPeers:
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/name: gateway-client
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: "1", memory: 512Mi}
+
+tls:
+  caSecret: ballast-ca
+  serverSecret: ballast-server
+
+ballast:
+  image: registry.example/ballast:0.1.0
+  replicas: 3
+  port: 8443
+  maxConcurrency: 64
+  tenantMaxConcurrency: 8
+  tenantRpm: 120
+  tenantTpm: 60000
+  stageImage: busybox:1.37
+  credentialsSecret: ballast-credentials
+  backend:
+    image: registry.example/vllm:reviewed
+    modelId: example-model
+    weightsClaim: ballast-weights
+    resources:
+      requests: {cpu: "1", memory: 4Gi}
+      limits: {cpu: "4", memory: 16Gi}
+  kms:
+    enabled: false
+    cidrs: []
+  networkPolicy:
+    extraTlsIngressPeers: []
+    prometheusPeer:
+      namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: monitoring}
+      podSelector:
+        matchLabels: {app.kubernetes.io/name: prometheus}
+  runtimeClassName: ""
+  restrictions:
+    configMapName: ""
+  scratchSize: 128Mi
+  preStopCommand: ["/bin/sh", "-c", "sleep 5"]
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: "2", memory: 1Gi}
+
+canary:
+  enabled: false
+  replicas: 1
+  image: registry.example/ballast:canary
+
+keda:
+  enabled: false
+  serverAddress: http://prometheus.monitoring.svc:9090
+  targetUtilization: 0.75
+  minReplicaCount: 2
+  maxReplicaCount: 20
+  fallback: {failureThreshold: 3, replicas: 3}

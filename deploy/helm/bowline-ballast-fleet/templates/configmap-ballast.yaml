@@ -1,0 +1,31 @@
+{{- $b := .Values.ballast }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ballast-runtime
+data:
+  ballast.toml: |
+    listen = "0.0.0.0:{{ $b.port }}"
+    probe_listen = "0.0.0.0:9090"
+    tls_cert = "/run/ballast/tls.crt"
+    tls_key = "/run/ballast/tls.key"
+    http2 = true
+    backend = "vllm"
+    upstream_loopback = "127.0.0.1:8000"
+    model_id = {{ required "set ballast.backend.modelId" $b.backend.modelId | toJson }}
+    weights_path = "/models/weights"
+    oags_issuer_keys_file = "/run/ballast/issuers.json"
+    metrics_token_file = "/run/ballast/metrics.token"
+    max_concurrency = {{ $b.maxConcurrency }}
+    tenant_max_concurrency = {{ $b.tenantMaxConcurrency }}
+    tenant_rpm = {{ $b.tenantRpm }}
+    tenant_tpm = {{ $b.tenantTpm }}
+    upstream_cb_failures = 3
+    upstream_cb_cooldown_secs = 15
+    shutdown_drain_secs = 60
+    {{- if .Values.gateway.upstreamTls.mtlsEnabled }}
+    client_ca_file = "/run/ballast/client-ca.crt"
+    {{- end }}
+    {{- if $b.restrictions.configMapName }}
+    restrictions_file = "/restrictions/restrictions.json"
+    {{- end }}
