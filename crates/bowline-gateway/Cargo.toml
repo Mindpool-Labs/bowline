@@ -16,6 +16,7 @@ bowline-core = { path = "../bowline-core" }
 tokio.workspace = true
 axum.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
@@ -36,3 +37,4 @@ crc32fast.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+rcgen = { version = "0.13.2", default-features = false, features = ["ring", "pem"] }

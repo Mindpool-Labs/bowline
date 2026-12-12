@@ -1,0 +1,99 @@
+{{- $peers := .Values.gateway.ingress.allowedPeers }}
+{{- $b := .Values.ballast }}
+{{- if or (not (kindIs "slice" $peers)) (empty $peers) }}
+{{- fail "gateway.ingress.allowedPeers requires a non-empty list" }}
+{{- end }}
+{{- range $cidr := $b.kms.cidrs }}
+{{- if not (regexMatch "^[:a-fA-F0-9.]+/([2-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$" $cidr) }}
+{{- fail "ballast.kms.cidrs requires specific destination CIDRs" }}
+{{- end }}
+{{- end }}
+{{- range $peer := concat $peers $b.networkPolicy.extraTlsIngressPeers (list $b.networkPolicy.prometheusPeer) }}
+{{- $bounded := false }}
+{{- $namespaceBounded := false }}
+{{- $exists := false }}
+{{- range $key := list "podSelector" "namespaceSelector" }}
+{{- $selector := default dict (get $peer $key) }}
+{{- $specific := not (empty $selector.matchLabels) }}
+{{- range $expr := $selector.matchExpressions }}
+{{- if and (eq $expr.operator "In") $expr.values }}
+{{- $specific = true }}
+{{- else if eq $expr.operator "Exists" }}
+{{- $exists = true }}
+{{- end }}
+{{- end }}
+{{- if eq $key "namespaceSelector" }}
+{{- $namespaceBounded = $specific }}
+{{- end }}
+{{- $bounded = or $bounded $specific }}
+{{- end }}
+{{- if and (or (hasKey $peer "namespaceSelector") $exists) (not $namespaceBounded) }}
+{{- fail "gateway.ingress.allowedPeers and Ballast peers require an explicit namespace match" }}
+{{- end }}
+{{- if hasKey $peer "ipBlock" }}
+{{- $bounded = regexMatch "^[:a-fA-F0-9.]+/([2-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$" (default "" $peer.ipBlock.cidr) }}
+{{- end }}
+{{- if not $bounded }}
+{{- fail "gateway.ingress.allowedPeers and Ballast peers require specific labels, In values or a bounded CIDR" }}
+{{- end }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fleet-default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bowline-gateway
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: bowline-gateway}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: {{- toYaml $peers | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: 8080}
+  egress:
+    {{- include "fleet.dns" . | nindent 4 }}
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: ballast-pool}
+      ports:
+        - {protocol: TCP, port: {{ $b.port }}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ballast-pool
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: ballast-pool}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: bowline-gateway}
+        {{- with $b.networkPolicy.extraTlsIngressPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: {{ $b.port }}}
+    - from:
+        - {{- toYaml $b.networkPolicy.prometheusPeer | nindent 10 }}
+      ports:
+        - {protocol: TCP, port: 9090}
+  egress:
+    {{- include "fleet.dns" . | nindent 4 }}
+    {{- if and $b.kms.enabled $b.kms.cidrs }}
+    - to:
+        {{- range $cidr := $b.kms.cidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 443}
+    {{- end }}

@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bowline-gateway
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: bowline-gateway}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: bowline-gateway}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-bowline.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: bowline-gateway
+      {{- include "fleet.pod" . | nindent 6 }}
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: bowline-gateway
+          image: {{ .Values.gateway.image | quote }}
+          args: ["serve", "--config", "/config/runtime/bowline.yaml"]
+          {{- include "fleet.container" . | nindent 10 }}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /health/ready, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health/live, port: http}
+          resources: {{- toYaml .Values.gateway.resources | nindent 12 }}
+          volumeMounts:
+            - {name: runtime, mountPath: /config/runtime, readOnly: true}
+            - {name: static, mountPath: /config/static, readOnly: true}
+            - {name: evidence, mountPath: /evidence}
+            - {name: ca, mountPath: /tls/ca, readOnly: true}
+            {{- if .Values.gateway.upstreamTls.mtlsEnabled }}
+            - {name: client, mountPath: /tls/client, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: runtime
+          configMap: {name: bowline-runtime}
+        - name: static
+          configMap:
+            name: {{ .Values.gateway.staticConfigMap | quote }}
+        - name: evidence
+          persistentVolumeClaim:
+            claimName: {{ .Values.gateway.evidenceClaim | quote }}
+        - name: ca
+          secret:
+            secretName: {{ .Values.tls.caSecret | quote }}
+            items: [{key: ca.crt, path: ca.crt}]
+        {{- if .Values.gateway.upstreamTls.mtlsEnabled }}
+        - name: client
+          secret:
+            secretName: {{ .Values.gateway.upstreamTls.clientSecretName | quote }}
+            defaultMode: 0440
+        {{- end }}

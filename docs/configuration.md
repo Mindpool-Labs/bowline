@@ -13,6 +13,9 @@ directory. Run `bowline preflight --config PATH --json` before starting the prod
 | --- | --- | --- |
 | `listen` | required | IP socket address. A non-loopback address requires at least one trusted proxy CIDR. |
 | `upstream` | required | Base HTTP or HTTPS URL for the unchanged serving path. URL userinfo and credential-bearing query parameters are rejected. |
+| `upstream_ca_file` | absent | PEM certificates that replace the built-in HTTPS roots. The upstream client ignores proxy environment variables. |
+| `upstream_client_cert_file` | absent | PEM client certificate chain, leaf first. Set both client files for mutual TLS. |
+| `upstream_client_key_file` | absent | Matching unencrypted PEM private key. Restrict access to the gateway user. |
 | `actual_supply_id` | required, non-empty | Exact registry entry representing the upstream model and location. Serve and preflight require it to exist. |
 | `policy_bundle` | required | Policy YAML path. |
 | `registry_feed` | required | Registry JSON path. |
@@ -86,6 +89,10 @@ runtime:
   ledger_segment_bytes: 67108864
   ledger_max_segments: 32
 ```
+
+These three files require HTTPS. Paths are relative to the configuration file. Serve and preflight
+read them for the original upstream only. Restart after rotation. Use certificate blocks only in
+certificate files and a single private key block in the key file.
 
 Never place credentials in `upstream`. Supply upstream credentials through the deployment's secret
 mechanism rather than embedding them in a URL. Pass normal client authorization through Bowline.

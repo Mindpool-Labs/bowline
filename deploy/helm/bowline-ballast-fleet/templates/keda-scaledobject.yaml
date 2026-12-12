@@ -1,0 +1,34 @@
+{{- $k := .Values.keda }}
+{{- if $k.enabled }}
+{{- $threshold := floor (mulf .Values.ballast.maxConcurrency $k.targetUtilization) | int }}
+{{- if or (lt $threshold 1) (gt (float64 $k.targetUtilization) 1.0) (lt (int $k.minReplicaCount) 1) (gt (int $k.minReplicaCount) (int $k.maxReplicaCount)) }}
+{{- fail "invalid KEDA utilization, concurrency or replica bounds" }}
+{{- end }}
+{{- if or (lt (int $k.fallback.replicas) (int $k.minReplicaCount)) (gt (int $k.fallback.replicas) (int $k.maxReplicaCount)) }}
+{{- fail "keda.fallback.replicas must be within replica bounds" }}
+{{- end }}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: ballast-primary
+spec:
+  scaleTargetRef:
+    name: ballast-primary
+  cooldownPeriod: 600
+  minReplicaCount: {{ $k.minReplicaCount }}
+  maxReplicaCount: {{ $k.maxReplicaCount }}
+  fallback: {{- toYaml $k.fallback | nindent 4 }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 600
+  triggers:
+    - type: prometheus
+      metricType: AverageValue
+      metadata:
+        serverAddress: {{ $k.serverAddress | quote }}
+        query: 'sum(ballast_inflight_requests{namespace="{{ .Release.Namespace }}"})'
+        threshold: {{ $threshold | quote }}
+        ignoreNullValues: "false"
+{{- end }}

@@ -1017,6 +1017,9 @@ async fn the_placement_listener_follows_the_file_lease() {
     let config = |gateway: SocketAddr, routing: SocketAddr| Config {
         listen: gateway.to_string(),
         upstream: "http://127.0.0.1:9".into(),
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: "public/mini".into(),
         policy_bundle: root.path().join("unused-policy.yaml"),
         registry_feed: root.path().join("unused-registry.json"),

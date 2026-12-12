@@ -815,6 +815,9 @@ fn test_config(ledger_dir: &std::path::Path) -> Config {
     Config {
         listen: "127.0.0.1:0".into(),
         upstream: "http://127.0.0.1:9".into(),
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: "public/test".into(),
         policy_bundle: "unused-policy.yaml".into(),
         registry_feed: "unused-registry.json".into(),

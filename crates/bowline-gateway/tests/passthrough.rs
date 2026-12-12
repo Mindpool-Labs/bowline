@@ -55,6 +55,9 @@ async fn enforcement_requires_active_provenance_from_injected_dependencies() {
     let config = Config {
         listen: "127.0.0.1:0".into(),
         upstream: "http://127.0.0.1:9".into(),
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: "public/echo-model".into(),
         policy_bundle: "unused-policy.yaml".into(),
         registry_feed: "unused-registry.json".into(),
@@ -1269,6 +1272,9 @@ async fn spawn_gateway_with_runtime(upstream: String, runtime: RuntimeConfig) ->
     let config = Config {
         listen: addr.to_string(),
         upstream,
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: "openai/gpt-5-mini".to_string(),
         policy_bundle: "policy.yaml".into(),
         registry_feed: "registry.json".into(),
@@ -1327,6 +1333,9 @@ async fn spawn_gateway_with_shadow(upstream: String, ledger_dir: &std::path::Pat
     let config = Config {
         listen: addr.to_string(),
         upstream,
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: "public/echo-model".to_string(),
         policy_bundle: "unused-policy.yaml".into(),
         registry_feed: "unused-registry.json".into(),
@@ -1397,6 +1406,9 @@ async fn spawn_managed_gateway(
     let config = Config {
         listen: addr.to_string(),
         upstream,
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: "public/echo-model".to_string(),
         policy_bundle: "policy.yaml".into(),
         registry_feed: "registry.json".into(),
@@ -1465,6 +1477,9 @@ async fn spawn_managed_gateway_with_registry(
     let config = Config {
         listen: addr.to_string(),
         upstream,
+        upstream_ca_file: None,
+        upstream_client_cert_file: None,
+        upstream_client_key_file: None,
         actual_supply_id: actual_supply_id.to_string(),
         policy_bundle: "policy.yaml".into(),
         registry_feed: "registry.json".into(),
