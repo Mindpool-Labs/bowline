@@ -57,14 +57,16 @@ Containers run as UID 65532 with a read-only root filesystem.
 ## Ballast configuration
 
 The flat TOML contains `listen`, `probe_listen`, `tls_cert`, `tls_key`, `http2`,
-`backend`, `upstream_loopback`, `model_id`, `weights_path`, `oags_issuer_keys_file`,
-`metrics_token_file`, `max_concurrency`, `tenant_max_concurrency`, `tenant_rpm`,
-`tenant_tpm`, `upstream_cb_failures`, `upstream_cb_cooldown_secs` and
+`backend`, `upstream_loopback`, `allow_loopback_upstream`, `model_id`, `weights_path`,
+`oags_issuer_keys_file`, `metrics_token_file`, `max_concurrency`, `tenant_max_concurrency`,
+`tenant_rpm`, `tenant_tpm`, `upstream_cb_failures`, `upstream_cb_cooldown_secs` and
 `shutdown_drain_secs`. Mutual TLS adds `client_ca_file`. Setting
-`ballast.restrictions.configMapName` adds `restrictions_file` and requires the
-ConfigMap key `restrictions.json`. Check the image version before rollout.
-Versions that require a separate loopback opt-in or expect
-`restriction_snapshot_file` need a compatible configuration.
+`ballast.restrictions.configMapName` adds `restriction_snapshot_file` and requires the
+ConfigMap key `restrictions.json`. These keys match `ballast serve --config` (`v1.2+`).
+
+For local `k3s` or `kind` smoke tests, create the two prerequisite PVCs (`ballast-weights`
+and `bowline-evidence`) in the release namespace before `helm install` so pods schedule
+immediately under `PodSecurity: restricted`.
 
 Kubernetes uses HTTP GET (`httpGet`) on port 9090 for readiness at `/readyz`
 and liveness at `/healthz`. Verify that the pod stays unready until the model

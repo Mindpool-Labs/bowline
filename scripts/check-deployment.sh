@@ -137,11 +137,11 @@ check_fleet() {
     egress = policy.dig("spec", "egress")
     abort "unexpected pool egress" unless egress.length == (ARGV.first == "kms" ? 2 : 1)
     toml = docs.find { |d| d.dig("metadata", "name") == "ballast-runtime" }.dig("data", "ballast.toml")
-    expected = %w[listen probe_listen tls_cert tls_key http2 backend upstream_loopback model_id weights_path
+    expected = %w[listen probe_listen tls_cert tls_key http2 backend upstream_loopback allow_loopback_upstream model_id weights_path
       oags_issuer_keys_file metrics_token_file max_concurrency tenant_max_concurrency tenant_rpm tenant_tpm
       upstream_cb_failures upstream_cb_cooldown_secs shutdown_drain_secs]
     expected << "client_ca_file" if mtls
-    expected << "restrictions_file" if ARGV.first == "kms"
+    expected << "restriction_snapshot_file" if ARGV.first == "kms"
     settings = toml.lines.map { |line| line.strip.split(" = ", 2) }
     abort "invalid Ballast schema" unless settings.map(&:first).sort == expected.sort
     values = settings.to_h

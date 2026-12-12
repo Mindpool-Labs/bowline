@@ -12,6 +12,7 @@ data:
     http2 = true
     backend = "vllm"
     upstream_loopback = "127.0.0.1:8000"
+    allow_loopback_upstream = true
     model_id = {{ required "set ballast.backend.modelId" $b.backend.modelId | toJson }}
     weights_path = "/models/weights"
     oags_issuer_keys_file = "/run/ballast/issuers.json"
@@ -27,5 +28,5 @@ data:
     client_ca_file = "/run/ballast/client-ca.crt"
     {{- end }}
     {{- if $b.restrictions.configMapName }}
-    restrictions_file = "/restrictions/restrictions.json"
+    restriction_snapshot_file = "/restrictions/restrictions.json"
     {{- end }}
