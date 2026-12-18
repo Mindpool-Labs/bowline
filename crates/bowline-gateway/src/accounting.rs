@@ -81,26 +81,54 @@ fn request_facts(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageFacts {
+    pub cached_prompt_tokens: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub source: UsageSource,
 }
 
+// Ignore messages, choices and output items while decoding upstream usage.
+#[derive(serde::Deserialize)]
+struct UsageEnvelope {
+    usage: Option<Value>,
+    response: Option<Value>,
+}
+
+fn upstream_usage(protocol: ProtocolKind, body: &[u8]) -> Option<UsageFacts> {
+    let envelope: UsageEnvelope = serde_json::from_slice(body).ok()?;
+    let usage = match protocol {
+        ProtocolKind::Responses => envelope
+            .response
+            .as_ref()
+            .and_then(|r| r.get("usage"))
+            .or(envelope.usage.as_ref()),
+        ProtocolKind::Unsupported => None,
+        _ => envelope.usage.as_ref(),
+    }?;
+    usage_from_value(protocol, usage)
+}
+
 pub fn parse_response_usage(protocol: ProtocolKind, body: &[u8]) -> UsageFacts {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|value| usage_from_value(usage_container(protocol, &value)?))
-        .unwrap_or_else(missing_usage)
+    upstream_usage(protocol, body).unwrap_or_else(missing_usage)
 }
 
 pub fn parse_sse_usage(protocol: ProtocolKind, collected: &[u8]) -> UsageFacts {
-    for value in sse_data_values(collected) {
-        if let Some(usage) = usage_container(protocol, &value).and_then(usage_from_value) {
-            return usage;
-        }
+    // Preserve the first observed billing totals. A final chunk can supply cache
+    // metadata only for that same input count. Never sum repeated stream events.
+    let mut events = collected
+        .split(|b| *b == b'\n')
+        .filter_map(|line| line.trim_ascii_start().strip_prefix(b"data:"))
+        .take_while(|data| data.trim_ascii() != b"[DONE]")
+        .filter_map(|data| upstream_usage(protocol, data));
+    let Some(mut usage) = events.next() else {
+        return missing_usage();
+    };
+    for event in events {
+        usage.cached_prompt_tokens = event
+            .cached_prompt_tokens
+            .filter(|_| event.input_tokens == usage.input_tokens);
     }
-
-    missing_usage()
+    usage
 }
 
 pub fn parse_sse_model(protocol: ProtocolKind, collected: &[u8]) -> Option<String> {
@@ -243,17 +271,6 @@ fn embeddings_input_tokens(input: &Value) -> Option<u64> {
     }
 }
 
-fn usage_container(protocol: ProtocolKind, value: &Value) -> Option<&Value> {
-    match protocol {
-        ProtocolKind::Responses => value
-            .get("response")
-            .and_then(|response| response.get("usage"))
-            .or_else(|| value.get("usage")),
-        ProtocolKind::ChatCompletions | ProtocolKind::Embeddings => value.get("usage"),
-        ProtocolKind::Unsupported => None,
-    }
-}
-
 fn request_model_field(value: &Value) -> Option<String> {
     value
         .get("model")
@@ -273,7 +290,7 @@ fn response_model_field(protocol: ProtocolKind, value: &Value) -> Option<String>
     .map(str::to_string)
 }
 
-fn usage_from_value(usage: &Value) -> Option<UsageFacts> {
+fn usage_from_value(protocol: ProtocolKind, usage: &Value) -> Option<UsageFacts> {
     usage.as_object()?;
     let input_tokens =
         token_field(usage, "prompt_tokens").or_else(|| token_field(usage, "input_tokens"));
@@ -284,7 +301,21 @@ fn usage_from_value(usage: &Value) -> Option<UsageFacts> {
         return None;
     }
 
+    let cached_prompt_tokens = match protocol {
+        ProtocolKind::ChatCompletions if token_field(usage, "prompt_tokens").is_some() => {
+            usage.get("prompt_tokens_details")
+        }
+        ProtocolKind::Responses
+            if token_field(usage, "input_tokens").is_some()
+                && token_field(usage, "prompt_tokens").is_none() =>
+        {
+            usage.get("input_tokens_details")
+        }
+        _ => None,
+    }
+    .and_then(|details| token_field(details, "cached_tokens"));
     Some(UsageFacts {
+        cached_prompt_tokens,
         input_tokens,
         output_tokens,
         source: UsageSource::Observed,
@@ -297,6 +328,7 @@ fn token_field(value: &Value, field: &str) -> Option<u64> {
 
 fn missing_usage() -> UsageFacts {
     UsageFacts {
+        cached_prompt_tokens: None,
         input_tokens: None,
         output_tokens: None,
         source: UsageSource::Missing,
@@ -318,6 +350,52 @@ mod tests {
         assert_eq!(facts.model.as_deref(), Some("echo"));
         assert!(facts.stream);
         assert_eq!(facts.est_input_tokens, 3);
+    }
+
+    #[test]
+    fn cache_usage_is_numeric_and_protocol_bound() {
+        use ProtocolKind::{ChatCompletions, Responses};
+        let chat = br#"{"usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":9}}}"#;
+        assert_eq!(
+            parse_response_usage(ChatCompletions, chat).cached_prompt_tokens,
+            Some(9)
+        );
+        assert_eq!(
+            parse_response_usage(Responses, chat).cached_prompt_tokens,
+            None
+        );
+        for body in [
+            r#"{"usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":"9"}}}"#,
+            r#"{"usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":-1}}}"#,
+            r#"{"choices":[{"message":{"usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":9}}}}]}"#,
+            r#"{"usage":{"prompt_tokens_details":{"cached_tokens":9}}}"#,
+        ] {
+            assert_eq!(
+                parse_response_usage(ChatCompletions, body.as_bytes()).cached_prompt_tokens,
+                None
+            );
+        }
+        let chunk = r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":8}}}}"#;
+        let stream = format!("data: {{\"usage\":null}}\n{chunk}\n{chunk}\n\ndata: [DONE]\n");
+        let facts = parse_sse_usage(Responses, stream.as_bytes());
+        assert_eq!(
+            (facts.input_tokens, facts.cached_prompt_tokens),
+            (Some(20), Some(8))
+        );
+    }
+
+    #[test]
+    fn responses_usage_accepts_nested_usage_and_non_object_response() {
+        for body in [
+            r#"{"response":{"usage":{"input_tokens":7,"output_tokens":5}}}"#,
+            r#"{"response":"done","usage":{"input_tokens":7,"output_tokens":5}}"#,
+        ] {
+            let usage = parse_response_usage(ProtocolKind::Responses, body.as_bytes());
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens),
+                (Some(7), Some(5))
+            );
+        }
     }
 
     #[test]

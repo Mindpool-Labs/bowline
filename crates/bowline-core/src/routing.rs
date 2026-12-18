@@ -25,6 +25,7 @@ pub enum RoutingSignal {
     NoProgress,
     CriticalError,
     ContextPressure,
+    ReviewRequested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +40,8 @@ pub enum RoutingTarget {
 pub enum RoutingReason {
     CurrentCriticalError,
     CurrentContextPressure,
+    CurrentReviewRequested,
+    CompactionEpochProgress,
     RecentNoProgress,
     RecentErrors,
     RecentExploration,
@@ -57,8 +60,13 @@ pub enum RoutingReason {
 pub fn target_reason_coherent(reason: RoutingReason, target: RoutingTarget) -> bool {
     matches!(
         (reason, target),
-        (RoutingReason::RecentProgress, RoutingTarget::Efficient)
-            | (RoutingReason::CurrentCriticalError, RoutingTarget::Capable)
+        (
+            RoutingReason::RecentProgress | RoutingReason::CompactionEpochProgress,
+            RoutingTarget::Efficient
+        ) | (
+            RoutingReason::CurrentReviewRequested,
+            RoutingTarget::Capable
+        ) | (RoutingReason::CurrentCriticalError, RoutingTarget::Capable)
             | (
                 RoutingReason::CurrentContextPressure,
                 RoutingTarget::Capable
@@ -112,6 +120,14 @@ pub struct StageCacheGuard {
     /// Informational. Bowline validates it but does not use it to select a target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_break_even_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_epoch_guard: Option<CompactionEpochGuard>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionEpochGuard {
+    pub max_compacted_switch_context_tokens: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +210,19 @@ impl StageRoutingProfile {
 
 impl StageCacheGuard {
     pub fn validate(&self) -> Result<(), RoutingError> {
+        if let Some(epoch) = self.compaction_epoch_guard {
+            let limit = epoch.max_compacted_switch_context_tokens;
+            if limit > MAX_SWITCH_CONTEXT_TOKENS
+                || self
+                    .max_switch_context_tokens
+                    .is_none_or(|cap| limit <= cap)
+            {
+                return Err(RoutingError::InvalidProfile {
+                    field: "cache_guard.compaction_epoch_guard.max_compacted_switch_context_tokens",
+                    reason: "must exceed the configured context cap and be at most 10000000",
+                });
+            }
+        }
         let in_steps = |value: u32| (1..=MAX_GUARD_STEPS).contains(&value);
         if !in_steps(self.max_switches_per_task) {
             return Err(RoutingError::InvalidProfile {
@@ -259,7 +288,9 @@ impl RoutingStepClasses {
                 RoutingSignal::ToolError | RoutingSignal::TestFailed => classes.error = true,
                 RoutingSignal::Exploration => classes.exploration = true,
                 RoutingSignal::Write | RoutingSignal::TestPassed => classes.progress = true,
-                RoutingSignal::CriticalError | RoutingSignal::ContextPressure => {}
+                RoutingSignal::CriticalError
+                | RoutingSignal::ContextPressure
+                | RoutingSignal::ReviewRequested => {}
             }
         }
         classes
@@ -330,6 +361,15 @@ fn select_stage_thresholds(
         });
     }
 
+    if current_step
+        .signals
+        .contains(&RoutingSignal::ReviewRequested)
+    {
+        return Ok(RoutingSelection {
+            target: RoutingTarget::Capable,
+            reason: RoutingReason::CurrentReviewRequested,
+        });
+    }
     let recent = recent_window_steps(profile, prior_steps, current_step);
     let mut no_progress = 0usize;
     let mut errors = 0usize;
@@ -457,6 +497,30 @@ pub fn select_stage_cache_aware_after_pruning(
     context_tokens: Option<u64>,
     prior_candidate_dispatched: bool,
 ) -> Result<RoutingSelection, RoutingError> {
+    select_stage_with_epoch(
+        profile,
+        pruned,
+        prior_steps,
+        prior_targets,
+        current_step,
+        context_tokens,
+        prior_candidate_dispatched,
+        false,
+    )
+}
+
+/// Only a validated transition from the previous committed epoch opens the window.
+#[allow(clippy::too_many_arguments)]
+pub fn select_stage_with_epoch(
+    profile: &StageRoutingProfile,
+    pruned: PrunedRoutingHistory,
+    prior_steps: &[RoutingStep],
+    prior_targets: &[RoutingTarget],
+    current_step: &RoutingStep,
+    context_tokens: Option<u64>,
+    prior_candidate_dispatched: bool,
+    epoch_advanced: bool,
+) -> Result<RoutingSelection, RoutingError> {
     let selection = select_stage_thresholds(profile, prior_steps, current_step)?;
     if prior_targets.len() != prior_steps.len() {
         return Err(RoutingError::HistoryMismatch);
@@ -505,6 +569,18 @@ pub fn select_stage_cache_aware_after_pruning(
         }
     }
     if context_exceeds_cap {
+        if epoch_advanced
+            && last_prior_target == Some(RoutingTarget::Capable)
+            && guard
+                .compaction_epoch_guard
+                .zip(context_tokens)
+                .is_some_and(|(epoch, tokens)| tokens <= epoch.max_compacted_switch_context_tokens)
+        {
+            return Ok(RoutingSelection {
+                target: RoutingTarget::Efficient,
+                reason: RoutingReason::CompactionEpochProgress,
+            });
+        }
         return blocked(RoutingReason::SwitchContextTooLarge);
     }
     Ok(selection)
@@ -734,11 +810,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compacted_cap_requires_a_smaller_normal_cap() {
+        for (normal, limit, valid) in [
+            (None, 10, false),
+            (Some(10), 9, false),
+            (Some(10), 10, false),
+            (Some(10), 11, true),
+            (Some(10), 10_000_000, true),
+            (Some(10), 10_000_001, false),
+        ] {
+            let mut g = guard(1, 1, normal);
+            g.compaction_epoch_guard = Some(CompactionEpochGuard {
+                max_compacted_switch_context_tokens: limit,
+            });
+            assert_eq!(g.validate().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn review_overrides_progress() {
+        let review = serde_json::from_str(r#""review-requested""#).unwrap();
+        let result = select_stage(
+            &oscillating_profile(None),
+            &[],
+            &step(&[RoutingSignal::Write, review]),
+        )
+        .unwrap();
+        assert_eq!(result.target, RoutingTarget::Capable);
+        assert_eq!(
+            serde_json::to_string(&result.reason).unwrap(),
+            r#""current-review-requested""#
+        );
+    }
+
     fn guard(max_switches: u32, min_dwell: u32, cap: Option<u64>) -> StageCacheGuard {
         StageCacheGuard {
             max_switches_per_task: max_switches,
             min_dwell_steps: min_dwell,
             max_switch_context_tokens: cap,
+            compaction_epoch_guard: None,
             min_break_even_steps: None,
         }
     }
@@ -872,6 +983,10 @@ mod tests {
             r#"{"cache_guard":{"min_dwell_steps":3,"max_switches_per_task":2},"default_target":"capable","progress_threshold":2,"exploration_threshold":2,"error_threshold":2,"recent_window":3,"kind":"stage","profile_id":"stage-main"}"#,
         )
         .unwrap();
+        assert_eq!(
+            p.digest(),
+            "sha256:ba61666e59f047160627316ef8d52905a138b9352827f7b5d45725f57e8b55eb"
+        );
         assert_eq!(reordered.digest(), p.digest());
         assert_ne!(p.digest(), profile().digest());
         for change in [
@@ -894,6 +1009,7 @@ mod tests {
             max_switches_per_task: 64,
             min_dwell_steps: 64,
             max_switch_context_tokens: Some(MAX_SWITCH_CONTEXT_TOKENS),
+            compaction_epoch_guard: None,
             min_break_even_steps: Some(64),
         };
         let mut p = profile();
@@ -1381,6 +1497,7 @@ mod tests {
                     max_switches_per_task: max,
                     min_dwell_steps: dwell,
                     max_switch_context_tokens: cap,
+                    compaction_epoch_guard: None,
                     min_break_even_steps: even,
                 })
         }
@@ -1398,6 +1515,28 @@ mod tests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn epoch_can_only_clear_a_new_switch_context_block(tokens in 101u64..=250, warm in any::<bool>(), advance in any::<bool>()) {
+                use RoutingTarget::{Capable,Efficient};
+                let mut g=guard(2,2,Some(100));
+                g.compaction_epoch_guard=Some(CompactionEpochGuard{max_compacted_switch_context_tokens:200});
+                let profile=oscillating_profile(Some(g));
+                let choose=|targets:&[RoutingTarget], signals:&[RoutingSignal]|select_stage_with_epoch(&profile,PrunedRoutingHistory::default(),&vec![step(&[]);targets.len()],targets,&step(signals),Some(tokens),warm,advance).unwrap();
+                let write=[RoutingSignal::Write];
+                let selection=choose(&[Capable],&write);
+                prop_assert_eq!(selection.reason,if advance && tokens<=200 {RoutingReason::CompactionEpochProgress}else{RoutingReason::SwitchContextTooLarge});
+                prop_assert!(target_reason_coherent(selection.reason,selection.target));
+                prop_assert_eq!(choose(&[Efficient],&write).reason,if warm {RoutingReason::RecentProgress}else{RoutingReason::SwitchContextTooLarge});
+                prop_assert_eq!(choose(&[Efficient,Capable],&write).reason,RoutingReason::SwitchDwellActive);
+                prop_assert_eq!(choose(&[Efficient,Capable,Efficient,Capable],&write).reason,RoutingReason::SwitchBudgetExhausted);
+                prop_assert_eq!(choose(&[Capable],&[]).reason,RoutingReason::DefaultCapable);
+                for signal in [RoutingSignal::CriticalError,RoutingSignal::ContextPressure,RoutingSignal::ReviewRequested,RoutingSignal::NoProgress,RoutingSignal::ToolError,RoutingSignal::Exploration] {
+                    let result=choose(&[Capable],&[RoutingSignal::Write,signal]);
+                    prop_assert_eq!(result.target,Capable);
+                    prop_assert!(!result.reason.is_cache_guard_block());
+                }
+            }
 
             #[test]
             fn without_a_guard_selection_is_exactly_select_stage(

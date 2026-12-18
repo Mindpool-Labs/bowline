@@ -830,7 +830,7 @@ async fn the_listener_fails_closed_for_auth_bounds_content_conflicts_and_unavail
         }),
         ("schema version", {
             let mut body = valid.clone();
-            body["schema_version"] = json!(2);
+            body["schema_version"] = json!(3);
             body
         }),
     ] {

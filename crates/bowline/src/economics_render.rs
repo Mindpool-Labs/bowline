@@ -785,7 +785,7 @@ fn controlled_enforcement_markdown(report: &ControlledEnforcementReport) -> Stri
 
 fn reprocessing_markdown(section: &ReprocessingSection) -> String {
     format!(
-        "## Modeled context reprocessing\n\nThis section is modeled, not observed. It prices each routed step at the model that served it, with the operator's cache ratios, and counts every model switch as a full cache miss on the new model. Steps that never reached a model are excluded and counted.\n\nManifest digest: `{}`  \nStatus: `{}`  \nTasks: `{}`  \nRouted steps: `{}`  \nCold steps: `{}`  \nSwitch steps: `{}`  \nSteady steps: `{}`  \nSwitches to efficient: `{}`  \nSwitches to capable: `{}`  \nExcluded undispatched steps: `{}`  \nCache-guard blocked decisions (dispatched steps the guard kept on capable): `{}` (budget `{}`, dwell `{}`, context `{}`)  \nModeled reprocessing cost: `${}`  \nCache-adjusted enforced cost: `${}`  \nCache-adjusted counterfactual cost: `${}`  \nCache-adjusted modeled delta: `${}`\n\n",
+        "## Modeled context reprocessing\n\nThe cost model prices each routed step at the model that served it, with the operator's cache ratios, and counts every model switch as a full cache miss on the new model. Steps that never reached a model are excluded and counted.\n\nManifest digest: `{}`  \nStatus: `{}`  \nTasks: `{}`  \nRouted steps: `{}`  \nCold steps: `{}`  \nSwitch steps: `{}`  \nSteady steps: `{}`  \nSwitches to efficient: `{}`  \nSwitches to capable: `{}`  \nExcluded undispatched steps: `{}`  \nCache-guard blocked decisions (dispatched steps the guard kept on capable): `{}` (budget `{}`, dwell `{}`, context `{}`)  \nModeled reprocessing cost: `${}`  \nCache-adjusted enforced cost: `${}`  \nCache-adjusted counterfactual cost: `${}`  \nCache-adjusted modeled delta: `${}`\n\n## Observed prefix cache usage\n\nCache hit rate (ppm): `{}`  \nComparable record coverage (ppm): `{}`  \nInvalid usage records: `{}`\n\n",
         section.manifest_digest,
         enum_name(&section.status),
         section.tasks,
@@ -804,13 +804,16 @@ fn reprocessing_markdown(section: &ReprocessingSection) -> String {
         fixed_usd(section.cache_adjusted_enforced_cost_micros),
         fixed_usd(section.cache_adjusted_counterfactual_cost_micros),
         fixed_signed_usd(section.cache_adjusted_delta_micros),
+        section.observed_cache_hit_ppm.map_or_else(||"unavailable".into(),|v|v.to_string()),
+        section.comparable_record_coverage_ppm.map_or_else(||"unavailable".into(),|v|v.to_string()),
+        section.invalid_usage_records,
     )
 }
 
 pub fn render_controlled_enforcement_payloads(
     report: &ControlledEnforcementReport,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
-    if !matches!(report.schema_version, 1 | 2) || !matches!(report.authority_schema_version, 2 | 3)
+    if !matches!(report.schema_version, 1 | 2) || !matches!(report.authority_schema_version, 2..=4)
     {
         anyhow::bail!("unsupported controlled-enforcement report schema");
     }

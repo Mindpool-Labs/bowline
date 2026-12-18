@@ -2081,6 +2081,7 @@ fn create_cancelled_authority_run(root: &Path) -> PathBuf {
         completion: CompletionStateV2::Cancelled,
         candidate_failure: None,
         status: Some(200),
+        cached_prompt_tokens: None,
         input_tokens: None,
         output_tokens: None,
         usage_source: UsageSource::Missing,

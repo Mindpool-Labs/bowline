@@ -367,6 +367,7 @@ pub struct AuthorityTerminalV2 {
     pub completion: CompletionStateV2,
     pub candidate_failure: Option<CandidateFailureClassV2>,
     pub status: Option<u16>,
+    pub cached_prompt_tokens: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub usage_source: UsageSource,
@@ -442,6 +443,7 @@ impl AuthorizedDispatchHandle {
             completion: terminal.completion,
             candidate_failure: terminal.candidate_failure,
             status: terminal.status,
+            cached_prompt_tokens: terminal.cached_prompt_tokens,
             input_tokens: terminal.input_tokens,
             output_tokens: terminal.output_tokens,
             usage_source: terminal.usage_source,
@@ -1057,6 +1059,7 @@ impl ManagedAuthorityWriter {
             completion: CompletionStateV2::PreDispatchRejected,
             candidate_failure: None,
             status: None,
+            cached_prompt_tokens: None,
             input_tokens: None,
             output_tokens: None,
             usage_source: UsageSource::Missing,
@@ -2723,6 +2726,7 @@ mod tests {
                     },
                     candidate_failure: failure,
                     status: Some(status),
+                    cached_prompt_tokens: None,
                     input_tokens: Some(10),
                     output_tokens: Some(20),
                     usage_source: UsageSource::Observed,
@@ -2812,6 +2816,7 @@ mod tests {
                     completion: CompletionStateV2::Succeeded,
                     candidate_failure: None,
                     status: Some(200),
+                    cached_prompt_tokens: input_tokens.map(|_| 5),
                     input_tokens,
                     output_tokens,
                     usage_source: UsageSource::Observed,
@@ -2835,6 +2840,11 @@ mod tests {
             else {
                 panic!("missing persisted outcome")
             };
+            assert_eq!(persisted.cached_prompt_tokens, input_tokens.map(|_| 5));
+            if input_tokens.is_some() {
+                assert_eq!(run.manifest().schema_version, 4);
+                assert_eq!(run.records()[1].schema_version(), 4);
+            }
             assert_eq!(persisted.input_tokens, input_tokens);
             assert_eq!(persisted.output_tokens, output_tokens);
             assert!(
@@ -5132,6 +5142,7 @@ mod tests {
                 completion: CompletionStateV2::Succeeded,
                 candidate_failure: None,
                 status: Some(200),
+                cached_prompt_tokens: None,
                 input_tokens: None,
                 output_tokens: None,
                 usage_source: UsageSource::Missing,
@@ -5457,6 +5468,7 @@ routes:
             completion: bowline_core::ledger::CompletionStateV2::Succeeded,
             candidate_failure: None,
             status: Some(200),
+            cached_prompt_tokens: None,
             input_tokens: Some(1),
             output_tokens: Some(1),
             usage_source: bowline_core::ledger::UsageSource::Observed,

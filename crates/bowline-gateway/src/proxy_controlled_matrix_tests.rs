@@ -467,7 +467,15 @@ async fn routed_cache_guard_context_cap_retains_capable_and_never_forwards_the_h
             expected_candidate: 0,
             expected_target: PlanTarget::Original,
             expected_evidence: EvidenceState::Unverified,
-            expected_reason: Some(SelectionReason::RoutingCapable),
+            expected_reason: Some(
+                if context.is_some_and(|v| {
+                    !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u64>().is_err()
+                }) {
+                    SelectionReason::RoutingUnavailable
+                } else {
+                    SelectionReason::RoutingCapable
+                },
+            ),
             routing: RoutingSetup::CacheGuarded {
                 context,
                 expected: RoutingReason::SwitchContextTooLarge,
@@ -1922,6 +1930,7 @@ async fn run_case_with_switchyard(
                 vec![bowline_core::routing::RoutingSignal::Write],
                 source,
                 Some(10),
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2367,6 +2376,21 @@ rules:
                     "{} routing pair",
                     case.name
                 );
+            }
+            RoutingSetup::CacheGuarded {
+                context: Some(raw), ..
+            } if !raw.bytes().all(|b| b.is_ascii_digit()) || raw.parse::<u64>().is_err() => {
+                assert!(matches!(
+                    decision.routing.as_ref(),
+                    Some(
+                        bowline_core::ledger::AuthorityRoutingBindingV3::Unavailable {
+                            cause:
+                                bowline_core::ledger::RoutingUnavailableCauseV3::MalformedMetadata,
+                            ..
+                        }
+                    )
+                ));
+                assert_eq!(decision.routing, outcome.routing);
             }
             RoutingSetup::CacheGuarded { expected, .. } => {
                 let target = if expected == bowline_core::routing::RoutingReason::RecentProgress {

@@ -23,8 +23,7 @@ pub(crate) struct RoutingMetadata {
     pub(crate) task_id: String,
     pub(crate) step_id: u64,
     pub(crate) signals: Vec<RoutingSignal>,
-    /// Trusted, content-free context size from `x-bowline-context-tokens`. A missing or invalid
-    /// value is `None`, which a configured context cap treats as too large.
+    pub(crate) prefix_epoch: Option<u64>,
     pub(crate) context_tokens: Option<u64>,
 }
 
@@ -67,6 +66,19 @@ pub(crate) struct ResolvedRequestContext {
     pub(crate) workload_identity_digest: Option<String>,
 }
 
+pub(crate) fn trusted_headers(headers: &HeaderMap, trusted: bool) -> HeaderMap {
+    let mut clean = headers.clone();
+    if !trusted {
+        for name in headers
+            .keys()
+            .filter(|name| name.as_str().starts_with("x-bowline-"))
+        {
+            clean.remove(name);
+        }
+    }
+    clean
+}
+
 pub(crate) fn resolve_request_context(
     policy: &PolicyBundle,
     headers: &HeaderMap,
@@ -76,11 +88,7 @@ pub(crate) fn resolve_request_context(
 ) -> ResolvedRequestContext {
     let untrusted_assertion = !trusted_peer
         && (headers.contains_key("x-bowline-app") || headers.contains_key("x-bowline-task-class"));
-    let mut trusted_headers = headers.clone();
-    if !trusted_peer {
-        trusted_headers.remove("x-bowline-app");
-        trusted_headers.remove("x-bowline-task-class");
-    }
+    let trusted_headers = trusted_headers(headers, trusted_peer);
     let app_header = resolve_app_header(&trusted_headers);
     let task_header = resolve_task_header(&trusted_headers);
     let authority_metadata_valid = !untrusted_assertion
@@ -116,6 +124,46 @@ pub(crate) fn resolve_request_context(
         resolved_tags,
         task_class,
         workload_identity_digest,
+    }
+}
+
+/// Deserialize only top-level routing assertions. Serde skips all inference content.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct BodyAssertions {
+    #[serde(deserialize_with = "required_value")]
+    task_id: Option<String>,
+    #[serde(deserialize_with = "required_value")]
+    step_id: Option<u64>,
+    #[serde(deserialize_with = "required_value", alias = "agent_signals")]
+    signals: Option<Vec<RoutingSignal>>,
+    #[serde(deserialize_with = "required_value")]
+    context_tokens: Option<u64>,
+    #[serde(deserialize_with = "required_value")]
+    prefix_epoch: Option<u64>,
+}
+
+pub(crate) fn required_value<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl RoutingMetadataResolution {
+    pub(crate) fn check_body(self, body: &[u8]) -> Self {
+        if let Self::Valid(m) = &self {
+            let agrees = serde_json::from_slice::<BodyAssertions>(body).is_ok_and(|a| {
+                a.task_id.is_none_or(|v| v == m.task_id)
+                    && a.step_id.is_none_or(|v| v == m.step_id)
+                    && a.signals.is_none_or(|v| v == m.signals)
+                    && a.context_tokens.is_none_or(|v| Some(v) == m.context_tokens)
+                    && a.prefix_epoch.is_none_or(|v| Some(v) == m.prefix_epoch)
+            });
+            if !agrees {
+                return Self::Unavailable(RoutingUnavailableCauseV3::MalformedMetadata);
+            }
+        }
+        self
     }
 }
 
@@ -166,18 +214,33 @@ pub(crate) fn resolve_routing_metadata(
             )
         }
     };
+    let prefix_epoch = decimal_header(headers, "x-bowline-prefix-epoch");
+    let context_tokens = resolve_context_tokens_header(headers);
+    if headers.contains_key("x-bowline-prefix-epoch")
+        && (prefix_epoch.is_none()
+            || (context_tokens.is_none() && headers.contains_key(CONTEXT_TOKENS_HEADER)))
+    {
+        return RoutingMetadataResolution::Unavailable(
+            RoutingUnavailableCauseV3::MalformedMetadata,
+        );
+    }
     RoutingMetadataResolution::Valid(RoutingMetadata {
+        prefix_epoch,
         task_id,
         step_id,
         signals,
-        context_tokens: resolve_context_tokens_header(headers),
+        context_tokens,
     })
 }
 
 /// One unsigned decimal integer: 1 to 20 ASCII digits, leading zeros allowed, no sign, no
 /// whitespace, and no overflow. Anything else, including a repeated header, is `None`.
 fn resolve_context_tokens_header(headers: &HeaderMap) -> Option<u64> {
-    let value = single_header(headers, CONTEXT_TOKENS_HEADER)?;
+    decimal_header(headers, CONTEXT_TOKENS_HEADER)
+}
+
+pub(crate) fn decimal_header(headers: &HeaderMap, name: &str) -> Option<u64> {
+    let value = single_header(headers, name)?;
     let decimal = !value.is_empty()
         && value.len() <= MAX_CONTEXT_TOKENS_DIGITS
         && value.bytes().all(|byte| byte.is_ascii_digit());
@@ -196,7 +259,7 @@ fn resolve_routing_identifier_header(headers: &HeaderMap, name: &str) -> Authori
     }
 }
 
-fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?.to_str().ok()?;
     (values.next().is_none()).then_some(value)
@@ -312,6 +375,47 @@ mod routing_metadata_tests {
         headers
     }
 
+    #[test]
+    fn untrusted_ingress_removes_all_reserved_values() {
+        let mut headers = routed_headers();
+        headers.append("x-bowline-future", "one".parse().unwrap());
+        headers.append("x-bowline-future", "two".parse().unwrap());
+        headers.append("accept", "application/json".parse().unwrap());
+        let clean = trusted_headers(&headers, false);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean["accept"], "application/json");
+    }
+
+    #[test]
+    fn conflicting_assertions_and_duplicate_epochs_fail_closed() {
+        let mut headers = routed_headers();
+        headers.insert("x-bowline-prefix-epoch", "9".parse().unwrap());
+        let valid = resolve_routing_metadata(&headers, true);
+        assert!(matches!(
+            valid.clone().check_body(
+                br#"{"signals":["write"],"prefix_epoch":9,"messages":[{"signals":["unknown"]}]}"#
+            ),
+            RoutingMetadataResolution::Valid(_)
+        ));
+        for body in [
+            r#"{"signals":["unknown"]}"#,
+            r#"{"prefix_epoch":8}"#,
+            r#"{"step_id":2}"#,
+        ] {
+            assert!(matches!(
+                valid.clone().check_body(body.as_bytes()),
+                RoutingMetadataResolution::Unavailable(
+                    RoutingUnavailableCauseV3::MalformedMetadata
+                )
+            ));
+        }
+        headers.append("x-bowline-prefix-epoch", "9".parse().unwrap());
+        assert!(matches!(
+            resolve_routing_metadata(&headers, true),
+            RoutingMetadataResolution::Unavailable(RoutingUnavailableCauseV3::MalformedMetadata)
+        ));
+    }
+
     fn context_tokens(headers: &HeaderMap, trusted: bool) -> Option<Option<u64>> {
         match resolve_routing_metadata(headers, trusted) {
             RoutingMetadataResolution::Valid(metadata) => Some(metadata.context_tokens),
@@ -364,9 +468,9 @@ mod routing_metadata_tests {
                 }
                 Err(_) => continue,
             }
-            // An invalid value never makes the step metadata malformed. It is absent, and a
-            // configured cap then retains capable.
-            assert_eq!(context_tokens(&headers, true), Some(None), "{value:?}");
+            assert_eq!(context_tokens(&headers, true), Some(None));
+            headers.insert("x-bowline-prefix-epoch", "0".parse().unwrap());
+            assert_eq!(context_tokens(&headers, true), None, "{value:?}");
         }
         let mut headers = routed_headers();
         headers.insert(
@@ -374,10 +478,14 @@ mod routing_metadata_tests {
             axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
         );
         assert_eq!(context_tokens(&headers, true), Some(None));
+        headers.insert("x-bowline-prefix-epoch", "0".parse().unwrap());
+        assert_eq!(context_tokens(&headers, true), None);
         let mut headers = routed_headers();
         headers.append(CONTEXT_TOKENS_HEADER, "10".parse().unwrap());
         headers.append(CONTEXT_TOKENS_HEADER, "10".parse().unwrap());
         assert_eq!(context_tokens(&headers, true), Some(None));
+        headers.insert("x-bowline-prefix-epoch", "0".parse().unwrap());
+        assert_eq!(context_tokens(&headers, true), None);
     }
 
     #[test]
