@@ -444,6 +444,7 @@ fn success_outcome() -> AuthorityOutcomeV2 {
         completion: CompletionStateV2::Succeeded,
         candidate_failure: None,
         status: Some(200),
+        cached_prompt_tokens: None,
         input_tokens: Some(100),
         output_tokens: Some(50),
         usage_source: UsageSource::Observed,

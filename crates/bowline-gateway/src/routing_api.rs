@@ -40,7 +40,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::routing_state::{
-    RoutingStateError, RoutingStateStore, RoutingStoredDecision, MAX_REQUEST_BYTES,
+    RoutingStateError, RoutingStateStore, RoutingStoredDecision, StepEpoch, MAX_REQUEST_BYTES,
 };
 use crate::writer::{ManagedWriter, ManagedWriterError, RecordContext};
 
@@ -224,9 +224,11 @@ struct DecisionRequest {
     task_id: String,
     step_id: u64,
     signals: Vec<RoutingSignal>,
-    /// Optional trusted context size. It matters only for a profile with a context cap.
+    /// Optional trusted context size. Replay binds it when the profile has a context cap or the step has a prefix epoch.
     #[serde(default)]
     context_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "crate::identity::required_value")]
+    prefix_epoch: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -315,6 +317,8 @@ struct PlacementStage {
     signals: Vec<RoutingSignal>,
     #[serde(default)]
     context_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "crate::identity::required_value")]
+    prefix_epoch: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -440,6 +444,11 @@ impl RoutingApiState {
 
     pub fn router(self) -> Router {
         Router::new()
+            .route(
+                "/v1/placement/capabilities",
+                axum::routing::get(capabilities),
+            )
+            .route("/health/capabilities", axum::routing::get(capabilities))
             .route("/v1/routing/decision", post(decision))
             .route("/v1/placement/decision", post(placement_decision))
             .with_state(self)
@@ -482,6 +491,54 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         == 0
 }
 
+async fn capabilities(State(state): State<RoutingApiState>, headers: HeaderMap) -> Response<Body> {
+    if !authorized(&state, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    response(
+        StatusCode::OK,
+        &serde_json::json!({"supported_signal_schema_versions":["bowline-tack-signals-v1","bowline-tack-signals-v2"]}),
+    )
+}
+
+fn valid_signals(
+    version: u32,
+    headers: &HeaderMap,
+    task: &str,
+    step: u64,
+    signals: &[RoutingSignal],
+    context: Option<u64>,
+    epoch: Option<u64>,
+) -> bool {
+    use crate::identity::{decimal_header, single_header};
+    let numeric = |name: &str, value: Option<u64>| {
+        !headers.contains_key(name) || (value.is_some() && decimal_header(headers, name) == value)
+    };
+    matches!(version, 1 | 2)
+        && headers.keys().all(|name| {
+            !name.as_str().starts_with("x-bowline-")
+                || matches!(
+                    name.as_str(),
+                    "x-bowline-task-id"
+                        | "x-bowline-step-id"
+                        | "x-bowline-agent-signals"
+                        | "x-bowline-context-tokens"
+                        | "x-bowline-prefix-epoch"
+                )
+        })
+        && (version == 2 || (epoch.is_none() && !signals.contains(&RoutingSignal::ReviewRequested)))
+        && (!headers.contains_key("x-bowline-task-id")
+            || single_header(headers, "x-bowline-task-id") == Some(task))
+        && numeric("x-bowline-step-id", Some(step))
+        && numeric("x-bowline-context-tokens", context)
+        && numeric("x-bowline-prefix-epoch", epoch)
+        && (!headers.contains_key("x-bowline-agent-signals")
+            || single_header(headers, "x-bowline-agent-signals")
+                .and_then(|s| serde_json::from_str::<Vec<RoutingSignal>>(s).ok())
+                .as_deref()
+                == Some(signals))
+}
+
 async fn decision(State(state): State<RoutingApiState>, request: Request) -> Response<Body> {
     let (parts, body) = request.into_parts();
     if !authorized(&state, &parts.headers) {
@@ -495,7 +552,15 @@ async fn decision(State(state): State<RoutingApiState>, request: Request) -> Res
         Ok(request) => request,
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_request"),
     };
-    if request.schema_version != 1 {
+    if !valid_signals(
+        request.schema_version,
+        &parts.headers,
+        &request.task_id,
+        request.step_id,
+        &request.signals,
+        request.context_tokens,
+        request.prefix_epoch,
+    ) {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     if !valid_request_identifier(&request.route_id) || !valid_request_identifier(&request.task_id) {
@@ -519,6 +584,11 @@ async fn decision(State(state): State<RoutingApiState>, request: Request) -> Res
         request.signals,
         RoutingDecisionSourceV3::LocalDecisionApi,
         request.context_tokens,
+        if request.schema_version == 2 {
+            StepEpoch::V2(request.prefix_epoch)
+        } else {
+            StepEpoch::Legacy
+        },
     ) {
         Ok(decision) => decision,
         Err(state_error) => return routing_state_error(state_error),
@@ -535,7 +605,7 @@ async fn decision(State(state): State<RoutingApiState>, request: Request) -> Res
     response(
         StatusCode::OK,
         &DecisionResponse {
-            schema_version: 1,
+            schema_version: request.schema_version,
             decision_id,
             route_id: request.route_id,
             profile_id: route.profile_id.clone(),
@@ -574,7 +644,23 @@ async fn placement_decision(
         Ok(request) => request,
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_request"),
     };
-    if request.schema_version != 1 {
+    if !matches!(request.schema_version, 1 | 2)
+        || match &request.stage {
+            Some(stage) => !valid_signals(
+                request.schema_version,
+                &parts.headers,
+                &stage.task_id,
+                stage.step_id,
+                &stage.signals,
+                stage.context_tokens,
+                stage.prefix_epoch,
+            ),
+            None => parts
+                .headers
+                .keys()
+                .any(|h| h.as_str().starts_with("x-bowline-")),
+        }
+    {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let Some(identity) = placement_identity(&request.workload, request.protocol) else {
@@ -631,6 +717,11 @@ async fn placement_decision(
             stage.signals,
             RoutingDecisionSourceV3::LocalDecisionApi,
             stage.context_tokens,
+            if request.schema_version == 2 {
+                StepEpoch::V2(stage.prefix_epoch)
+            } else {
+                StepEpoch::Legacy
+            },
         ) {
             Ok(stored) => Some((stage.route_id, route, stored)),
             Err(state_error) => return routing_state_error(state_error),
@@ -661,7 +752,7 @@ async fn placement_decision(
         ),
     });
     let body = PlacementDecisionResponse {
-        schema_version: 1,
+        schema_version: request.schema_version,
         decision_id,
         policy_digest: decision.policy_digest.clone(),
         registry_digest: placement.registry_digest.clone(),
@@ -985,6 +1076,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capabilities_require_authorization() {
+        let (state, _dir) = test_state();
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            capabilities(State(state.clone()), headers.clone())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        headers.insert(AUTHORIZATION, "Bearer routing-test-secret".parse().unwrap());
+        let res = capabilities(State(state), headers).await;
+        let value: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(
+            value["supported_signal_schema_versions"],
+            serde_json::json!(["bowline-tack-signals-v1", "bowline-tack-signals-v2"])
+        );
+    }
+
+    #[tokio::test]
     async fn strict_contract_limits_bodies_and_never_discloses_authorization() {
         let payload = br#"{"schema_version":1,"route_id":"route-main","task_id":"task-1","step_id":1,"signals":["write"]}"#.to_vec();
         let (state, _directory) = test_state();
@@ -1043,6 +1154,7 @@ mod tests {
             max_switches_per_task: 4,
             min_dwell_steps: 1,
             max_switch_context_tokens: Some(1_000),
+            compaction_epoch_guard: None,
             min_break_even_steps: None,
         };
         let (state, _directory) = test_state_with(Some(guard));
@@ -1585,7 +1697,7 @@ mod tests {
                 ("/workload/tags", json!(["team:payments"])),
                 ("/workload/tags", json!(["a b"])),
                 ("/workload/tags", json!(vec!["t"; MAX_PLACEMENT_TAGS + 1])),
-                ("/schema_version", json!(2)),
+                ("/schema_version", json!(3)),
                 ("/protocol", json!("unsupported")),
                 ("/protocol", json!("completions")),
                 ("/declared_task_class", json!("expensive")),
@@ -1750,11 +1862,108 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn versioned_stage_commits_and_replays_epochs() {
+            let guard=serde_json::from_value(json!({"max_switches_per_task":2,"min_dwell_steps":1,"max_switch_context_tokens":100,"compaction_epoch_guard":{"max_compacted_switch_context_tokens":200}})).unwrap();
+            let (state, _dir) = placement_state(Some(guard), context());
+            let mut body = request(json!({}));
+            body["stage"] = json!({"route_id":"route-main","task_id":"epoch","step_id":1,"signals":["review-requested"]});
+            assert_eq!(place(&state, body.clone()).await.0, StatusCode::BAD_REQUEST);
+            body["stage"]["signals"] = json!(["write"]);
+            for value in [json!(null), json!(5)] {
+                body["stage"]["prefix_epoch"] = value;
+                assert_eq!(place(&state, body.clone()).await.0, StatusCode::BAD_REQUEST);
+            }
+            body["schema_version"] = json!(2);
+            body["stage"]["context_tokens"] = json!(150);
+            for (id, epoch, signal, reason) in [
+                (1, 5, "write", "default-capable"),
+                (2, 6, "review-requested", "current-review-requested"),
+                (3, 6, "write", "switch-context-too-large"),
+                (4, 7, "write", "compaction-epoch-progress"),
+            ] {
+                body["stage"]["step_id"] = json!(id);
+                body["stage"]["prefix_epoch"] = json!(epoch);
+                body["stage"]["signals"] = json!([signal]);
+                let (status, response) = place(&state, body.clone()).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(response["schema_version"], 2);
+                assert_eq!(response["stage_decision"]["reason"], reason);
+                assert_eq!(place(&state, body.clone()).await.1, response);
+            }
+            body["stage"]["prefix_epoch"] = json!(9);
+            assert_eq!(place(&state, body.clone()).await.0, StatusCode::CONFLICT);
+            body["stage"]["step_id"] = json!(5);
+            assert_eq!(place(&state, body).await.0, StatusCode::CONFLICT);
+        }
+
+        #[tokio::test]
+        async fn uncapped_v2_context_and_header_agreement_are_bound() {
+            let (state, _dir) = placement_state(None, context());
+            let mut body = request(json!({}));
+            body["schema_version"] = json!(2);
+            body["stage"] = json!({"route_id":"route-main","task_id":"test","step_id":1,"signals":["write"],"context_tokens":10});
+            let req = Request::builder()
+                .header(AUTHORIZATION, AUTH)
+                .header("x-bowline-agent-signals", r#"["unknown"]"#)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            assert_eq!(
+                placement_decision(State(state.clone()), req).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            let (status, response) = place(&state, body.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response["stage_decision"]["reason"], "default-capable");
+            body["stage"]["context_tokens"] = json!(11);
+            assert_eq!(place(&state, body.clone()).await.0, StatusCode::OK);
+            body["stage"]["task_id"] = json!("with-epoch");
+            body["stage"]["prefix_epoch"] = json!(0);
+            assert_eq!(place(&state, body.clone()).await.0, StatusCode::OK);
+            body["stage"]["context_tokens"] = json!(12);
+            assert_eq!(place(&state, body).await.0, StatusCode::CONFLICT);
+        }
+
+        #[tokio::test]
+        async fn decisions_reject_unknown_reserved_headers() {
+            let (state, _dir) = placement_state(None, context());
+            let stage =
+                json!({"route_id":"route-main","task_id":"test","step_id":1,"signals":["write"]});
+            let mut routing = stage.clone();
+            routing["schema_version"] = json!(1);
+            let mut placement = request(json!({}));
+            let build = |body: &Value| {
+                Request::builder()
+                    .header(AUTHORIZATION, AUTH)
+                    .header("X-Bowline-Extra", "1")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            };
+            assert_eq!(
+                placement_decision(State(state.clone()), build(&placement))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+            placement["stage"] = stage;
+            assert_eq!(
+                placement_decision(State(state.clone()), build(&placement))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                decision(State(state), build(&routing)).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        #[tokio::test]
         async fn stage_context_tokens_follow_the_profile_cache_guard() {
             let guard = bowline_core::routing::StageCacheGuard {
                 max_switches_per_task: 4,
                 min_dwell_steps: 1,
                 max_switch_context_tokens: Some(64_000),
+                compaction_epoch_guard: None,
                 min_break_even_steps: None,
             };
             let (state, _directory) = placement_state(Some(guard), context());

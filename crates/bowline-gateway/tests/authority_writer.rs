@@ -108,6 +108,7 @@ fn outcome(id: &str) -> AuthorityOutcomeV2 {
         completion: CompletionStateV2::Succeeded,
         candidate_failure: None,
         status: Some(200),
+        cached_prompt_tokens: None,
         input_tokens: Some(10),
         output_tokens: Some(5),
         usage_source: UsageSource::Observed,

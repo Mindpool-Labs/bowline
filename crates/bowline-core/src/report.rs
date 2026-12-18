@@ -184,6 +184,12 @@ pub enum ReprocessingStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReprocessingSection {
+    #[serde(default)]
+    pub observed_cache_hit_ppm: Option<u64>,
+    #[serde(default)]
+    pub comparable_record_coverage_ppm: Option<u64>,
+    #[serde(default)]
+    pub invalid_usage_records: u64,
     pub manifest_digest: String,
     pub status: ReprocessingStatus,
     pub tasks: u64,
@@ -346,11 +352,11 @@ fn aggregate_controlled_enforcement_report(
         .collect();
     Ok(ControlledEnforcementReport {
         schema_version: 2,
-        authority_schema_version: if records.iter().any(|record| record.schema_version() == 3) {
-            3
-        } else {
-            2
-        },
+        authority_schema_version: records
+            .iter()
+            .map(AuthorityRecordV2::schema_version)
+            .max()
+            .unwrap_or(2),
         complete,
         run_id: run_id.to_owned(),
         records_digest: records_digest.to_owned(),
@@ -478,7 +484,46 @@ fn aggregate_reprocessing_section(
             outcome.input_tokens.is_some() && outcome.output_tokens.is_some()
         });
 
+    // Count each dispatched decision once, independent of stream chunk count.
+    let mut unique = BTreeSet::new();
+    let (mut prompt, mut cached, mut comparable, mut invalid_usage_records) =
+        (0u128, 0u128, 0u128, 0u64);
+    for (_, _, _, outcome) in &steps {
+        if !unique.insert(&outcome.decision_id)
+            || outcome.usage_source != crate::ledger::UsageSource::Observed
+        {
+            continue;
+        }
+        if let (Some(input), Some(hit)) = (outcome.input_tokens, outcome.cached_prompt_tokens) {
+            if hit > input {
+                ControlledAccumulator::increment(
+                    &mut invalid_usage_records,
+                    "invalid_usage_records",
+                )?;
+                continue;
+            }
+            prompt = prompt
+                .checked_add(u128::from(input))
+                .ok_or(overflow("prompt_tokens"))?;
+            cached = cached
+                .checked_add(u128::from(hit))
+                .ok_or(overflow("cached_prompt_tokens"))?;
+            comparable += 1;
+        }
+    }
+    let ppm = |n: u128, d: u128| -> Result<Option<u64>, ControlledEnforcementReportError> {
+        if d == 0 {
+            return Ok(None);
+        }
+        let value = n.checked_mul(1_000_000).ok_or(overflow("cache_ppm"))? / d;
+        Ok(Some(
+            u64::try_from(value).map_err(|_| overflow("cache_ppm"))?,
+        ))
+    };
     let mut section = ReprocessingSection {
+        observed_cache_hit_ppm: ppm(cached, prompt)?,
+        comparable_record_coverage_ppm: ppm(comparable, unique.len() as u128)?,
+        invalid_usage_records,
         manifest_digest,
         status: if costs_available {
             ReprocessingStatus::Available
@@ -528,6 +573,8 @@ fn aggregate_reprocessing_section(
             | RoutingReason::RecentErrors
             | RoutingReason::RecentExploration
             | RoutingReason::RecentProgress
+            | RoutingReason::CurrentReviewRequested
+            | RoutingReason::CompactionEpochProgress
             | RoutingReason::DefaultCapable => continue,
         };
         ControlledAccumulator::increment(counter, metric)?;
@@ -834,6 +881,7 @@ mod controlled_aggregation_tests {
             completion,
             candidate_failure: None,
             status: Some(200),
+            cached_prompt_tokens: None,
             input_tokens: cost.map(|_| 1),
             output_tokens: cost.map(|_| 1),
             usage_source: if cost.is_some() {
@@ -1261,6 +1309,40 @@ targets:
         aggregate_reprocessing_section(records, complete, &manifest()).unwrap()
     }
 
+    #[test]
+    fn observed_cache_hit_weights_tokens_and_counts_distinct_decisions() {
+        let make = |id: u64, input, hit| {
+            let mut record = step(&task(1), id, RoutingTarget::Capable, Some(input), Some(1));
+            if let AuthorityRecordV2::Outcome {
+                outcome,
+                schema_version,
+                ..
+            } = &mut record
+            {
+                outcome.decision_id = id.to_string();
+                outcome.cached_prompt_tokens = hit;
+                if hit.is_some() {
+                    *schema_version = 4;
+                }
+            }
+            record
+        };
+        let records = [
+            make(1, 100, Some(50)),
+            make(1, 100, Some(50)),
+            make(2, 900, Some(90)),
+            make(3, 99, Some(100)),
+            make(4, 10, None),
+        ];
+        let stats = section(&records, true);
+        assert_eq!(stats.observed_cache_hit_ppm, Some(140_000));
+        assert_eq!(stats.comparable_record_coverage_ppm, Some(500_000));
+        assert_eq!(stats.invalid_usage_records, 1);
+        let missing = section(&[make(1, 0, Some(0))], true);
+        assert_eq!(missing.observed_cache_hit_ppm, None);
+        assert_eq!(section(&[], true).comparable_record_coverage_ppm, None);
+    }
+
     /// A routed step with an explicit routing reason. Its semantic target follows the reason.
     fn reasoned_step(
         task_reference_digest: &str,
@@ -1456,6 +1538,9 @@ targets:
         assert_eq!(
             result,
             ReprocessingSection {
+                observed_cache_hit_ppm: None,
+                comparable_record_coverage_ppm: Some(0),
+                invalid_usage_records: 0,
                 manifest_digest: manifest().digest().unwrap(),
                 status: ReprocessingStatus::Available,
                 tasks: 1,

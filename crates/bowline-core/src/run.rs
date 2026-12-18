@@ -212,14 +212,12 @@ impl AuthorityRunStoreV2 {
         sequence: u64,
         record_schema_version: u32,
     ) -> Result<(), RunError> {
-        if !matches!(record_schema_version, 2 | 3) {
+        if !matches!(record_schema_version, 2..=4) {
             return Err(RunError::UnsupportedSchema(record_schema_version));
         }
         self.validate_authority_sequence(sequence)?;
         let mut manifest = self.lock_authority_manifest();
-        if record_schema_version == 3 {
-            manifest.schema_version = AUTHORITY_RUN_MANIFEST_ROUTING_SCHEMA_VERSION;
-        }
+        manifest.schema_version = manifest.schema_version.max(record_schema_version);
         // The caller's flush publishes the manifest. Writing it here too doubled the fsyncs on
         // every authority record, routed or not, inside the pre-dispatch path.
         increment(&mut manifest.recorded, "recorded")
@@ -341,7 +339,7 @@ pub(crate) fn load_authority_manifest_at(
     let manifest: AuthorityRunManifestV2 = serde_json::from_slice(&bytes)?;
     if !matches!(
         manifest.schema_version,
-        AUTHORITY_RUN_MANIFEST_SCHEMA_VERSION | AUTHORITY_RUN_MANIFEST_ROUTING_SCHEMA_VERSION
+        AUTHORITY_RUN_MANIFEST_SCHEMA_VERSION | AUTHORITY_RUN_MANIFEST_ROUTING_SCHEMA_VERSION | 4
     ) {
         return Err(RunError::UnsupportedSchema(manifest.schema_version));
     }

@@ -103,6 +103,8 @@ fn schemas_compile_as_draft_2020_12() {
     for name in [
         "placement-decision-v1.schema.json",
         "routing-signals-v1.schema.json",
+        "routing-signals-v2.schema.json",
+        "placement-decision-v2.schema.json",
     ] {
         let document = schema(name);
         assert_eq!(
@@ -261,6 +263,46 @@ impl LivePlacement {
         self.server.shutdown(Duration::from_secs(2)).await.unwrap();
         self.writer.shutdown(Duration::from_secs(2)).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn v2_capabilities_and_review_match_the_published_contracts() {
+    let live = LivePlacement::start(None).await;
+    for path in ["/v1/placement/capabilities", "/health/capabilities"] {
+        let url = live.url.replace("/v1/placement/decision", path);
+        assert_eq!(live.client.get(&url).send().await.unwrap().status(), 401);
+        let response = live
+            .client
+            .get(url)
+            .header("authorization", AUTH)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        assert_eq!(
+            value["supported_signal_schema_versions"],
+            json!(["bowline-tack-signals-v1", "bowline-tack-signals-v2"])
+        );
+    }
+    let placement = compile(&schema("placement-decision-v2.schema.json"));
+    let routing = compile(&schema("routing-signals-v2.schema.json"));
+    let mut request = valid_request();
+    request["schema_version"] = json!(2);
+    request["stage"]["signals"] = json!(["review-requested"]);
+    request["stage"]["prefix_epoch"] = json!(42);
+    assert_valid(&placement, &request);
+    let (status, body) = post(&live.client, &live.url, &request).await;
+    assert_eq!(status, 200);
+    assert_valid(&placement, &body);
+    assert_eq!(body["stage_decision"]["reason"], "current-review-requested");
+    for (target, reason) in [
+        ("capable", "current-review-requested"),
+        ("efficient", "compaction-epoch-progress"),
+    ] {
+        assert_valid(&routing, &json!({"target":target,"reason":reason}));
+    }
+    live.shutdown().await;
 }
 
 #[tokio::test]
@@ -590,6 +632,7 @@ fn stage_cache_guards_and_live_outcomes_conform_to_the_routing_signals_schema() 
         max_switches_per_task,
         min_dwell_steps,
         max_switch_context_tokens: context,
+        compaction_epoch_guard: None,
         min_break_even_steps: break_even,
     };
     for candidate in [

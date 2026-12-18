@@ -25,9 +25,9 @@ use bowline_core::config::{
 };
 use bowline_core::ledger::{RoutingDecisionSourceV3, RoutingUnavailableCauseV3};
 use bowline_core::routing::{
-    recent_window_steps, select_stage_cache_aware_after_pruning, task_reference,
-    PrunedRoutingHistory, RoutingReason, RoutingSelection, RoutingSignal, RoutingStep,
-    RoutingTarget, StageRoutingProfile, MAX_RECENT_WINDOW,
+    recent_window_steps, select_stage_with_epoch, task_reference, PrunedRoutingHistory,
+    RoutingReason, RoutingSelection, RoutingSignal, RoutingStep, RoutingTarget,
+    StageRoutingProfile, MAX_RECENT_WINDOW,
 };
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
@@ -132,10 +132,11 @@ struct StoredRecord {
     source: RoutingDecisionSourceV3,
     state_digest: String,
     decision_digest: String,
-    /// The trusted context size the selection used. Present only when the profile has a context
-    /// cap, so a record without one keeps its earlier bytes and digests.
+    /// Bind supplied context to the step even when the profile has no size cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +181,8 @@ pub struct RoutingStateHealth {
 /// `base_state`, and `pruned` then stand for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TaskState {
+    last_committed_prefix_epoch: u64,
+    base_epoch: u64,
     /// The number of steps before `records[0]`.
     base_step: u64,
     /// The prior state of `records[0]`: `empty`, `resumed`, or the state digest of the last
@@ -197,6 +200,8 @@ struct TaskState {
 impl TaskState {
     fn new(base_step: u64, base_state: &str) -> Self {
         Self {
+            last_committed_prefix_epoch: 0,
+            base_epoch: 0,
             base_step,
             base_state: base_state.into(),
             pruned: PrunedRoutingHistory::default(),
@@ -240,6 +245,9 @@ impl TaskState {
             return;
         }
         let dropped = self.records.drain(..removed).collect::<Vec<_>>();
+        if let Some(epoch) = dropped.iter().rev().find_map(|r| r.prefix_epoch) {
+            self.base_epoch = epoch;
+        }
         self.pruned
             .extend(dropped.iter().map(|record| record.target));
         self.base_step += removed as u64;
@@ -320,6 +328,8 @@ struct SnapshotHeader {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SnapshotTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_epoch: Option<u64>,
     task_ref: String,
     base_step: u64,
     base_state: String,
@@ -476,6 +486,22 @@ impl RoutingStateError {
     }
 }
 
+/// The v2 contract starts a task on capable even when its first epoch is omitted.
+#[derive(Clone, Copy)]
+pub enum StepEpoch {
+    Legacy,
+    V2(Option<u64>),
+}
+
+impl From<Option<u64>> for StepEpoch {
+    fn from(epoch: Option<u64>) -> Self {
+        match epoch {
+            None => Self::Legacy,
+            Some(value) => Self::V2(Some(value)),
+        }
+    }
+}
+
 impl RoutingStateStore {
     pub fn open(
         ledger_dir: impl AsRef<Path>,
@@ -575,11 +601,11 @@ impl RoutingStateStore {
             signals,
             source,
             None,
+            None,
         )
     }
 
-    /// `context_tokens` is the trusted, content-free context size of this step. It takes part in
-    /// selection, replay identity, and the state digest only when the profile has a context cap.
+    /// Commit trusted context and epoch together with the selected step.
     #[allow(clippy::too_many_arguments)]
     pub fn decide_with_context(
         &self,
@@ -590,11 +616,21 @@ impl RoutingStateStore {
         signals: Vec<RoutingSignal>,
         source: RoutingDecisionSourceV3,
         context_tokens: Option<u64>,
+        epoch: impl Into<StepEpoch>,
     ) -> Result<RoutingStoredDecision, RoutingStateError> {
-        let context_tokens = profile
-            .cache_guard
-            .and_then(|guard| guard.max_switch_context_tokens)
-            .and(context_tokens);
+        let epoch = epoch.into();
+        let prefix_epoch = match epoch {
+            StepEpoch::Legacy => None,
+            StepEpoch::V2(value) => value,
+        };
+        let context_tokens = if prefix_epoch.is_some() {
+            context_tokens
+        } else {
+            profile
+                .cache_guard
+                .and_then(|guard| guard.max_switch_context_tokens)
+                .and(context_tokens)
+        };
         if step_id == 0 || signals.len() > MAX_REQUEST_SIGNALS || route_digest.is_empty() {
             return Err(RoutingStateError::Invalid);
         }
@@ -612,7 +648,7 @@ impl RoutingStateStore {
         }
         let compacts = self.limits.retention.compacts();
         let mut compacted = false;
-        if self.compaction_due(&data, &task_ref) {
+        if !data.tasks.contains_key(&task_ref) && self.compaction_due(&data, &task_ref) {
             self.compact_or_fail(&mut data, &task_ref)?;
             compacted = true;
         }
@@ -633,6 +669,7 @@ impl RoutingStateStore {
                 if prior.route_digest == route_digest
                     && prior.profile_digest == profile_digest
                     && prior.signals == current.signals
+                    && prior.prefix_epoch == prefix_epoch
                     && prior.context_tokens == context_tokens
                     && prior.source == source
                 {
@@ -666,7 +703,25 @@ impl RoutingStateStore {
         }
         // Under retention an absent task may be an evicted one that returns at any step, step 1
         // included. It starts fresh with no prior progress and never selects efficient.
-        let fresh_start = compacts && !data.tasks.contains_key(&task_ref);
+        let epoch_advanced = match (data.tasks.get(&task_ref), prefix_epoch) {
+            (Some(task), Some(epoch)) if epoch != task.last_committed_prefix_epoch => {
+                if task.last_committed_prefix_epoch.checked_add(1) != Some(epoch) {
+                    return Err(RoutingStateError::StepConflict);
+                }
+                true
+            }
+            _ => false,
+        };
+        if !compacted && self.compaction_due(&data, &task_ref) {
+            self.compact_or_fail(&mut data, &task_ref)?;
+            compacted = true;
+        }
+        let fresh_start = (compacts
+            || matches!(epoch, StepEpoch::V2(_))
+            || profile
+                .cache_guard
+                .is_some_and(|g| g.compaction_epoch_guard.is_some()))
+            && !data.tasks.contains_key(&task_ref);
         let task = data.tasks.get(&task_ref);
         let records = task.map(|task| task.records.as_slice()).unwrap_or_default();
         let pruned = task.map(|task| task.pruned).unwrap_or_default();
@@ -683,7 +738,7 @@ impl RoutingStateStore {
         let prior_candidate_dispatched = records
             .last()
             .is_some_and(|last| data.candidate_dispatched.get(&task_ref) == Some(&last.step_id));
-        let selection = select_stage_cache_aware_after_pruning(
+        let selection = select_stage_with_epoch(
             profile,
             pruned,
             &prior_steps,
@@ -691,21 +746,24 @@ impl RoutingStateStore {
             &current,
             context_tokens,
             prior_candidate_dispatched,
+            epoch_advanced,
         )
         .map_err(|_| RoutingStateError::Invalid)?;
         let recent_window = RecentWindowSummary::from_steps(
             recent_window_steps(profile, &prior_steps, &current)
                 .map(|step| step.signals.as_slice()),
         );
-        let RoutingSelection { target, reason } =
-            if fresh_start && selection.target == RoutingTarget::Efficient {
-                RoutingSelection {
-                    target: RoutingTarget::Capable,
-                    reason: RoutingReason::DefaultCapable,
-                }
-            } else {
-                selection
-            };
+        let RoutingSelection { target, reason } = if fresh_start
+            && (selection.target == RoutingTarget::Efficient
+                || selection.reason.is_cache_guard_block())
+        {
+            RoutingSelection {
+                target: RoutingTarget::Capable,
+                reason: RoutingReason::DefaultCapable,
+            }
+        } else {
+            selection
+        };
         let prior_state = match task {
             Some(task) => task.last_state(),
             None if resumed => RESUMED_STATE,
@@ -722,6 +780,7 @@ impl RoutingStateStore {
             reason,
             source,
             context_tokens,
+            prefix_epoch,
         });
         let decision_digest = digest(
             b"bowline.routing.decision.v1",
@@ -748,6 +807,7 @@ impl RoutingStateStore {
             state_digest: state_digest.clone(),
             decision_digest: decision_digest.clone(),
             context_tokens,
+            prefix_epoch,
         };
         // The rollback journal is the first durable mutation. It names both the old committed
         // prefix and the exact next prefix, so a failed call can never become a later decision.
@@ -827,6 +887,9 @@ impl RoutingStateStore {
             .tasks
             .get_mut(&task_ref)
             .expect("the task was inserted");
+        if let Some(epoch) = prefix_epoch {
+            task.last_committed_prefix_epoch = epoch;
+        }
         task.records.push(record);
         // Retention bounds the window at every commit, so replay and conflicts do not depend on
         // when the last compaction ran.
@@ -1159,6 +1222,7 @@ struct StateDigestInput<'a> {
     reason: RoutingReason,
     source: RoutingDecisionSourceV3,
     context_tokens: Option<u64>,
+    prefix_epoch: Option<u64>,
 }
 
 /// One derivation for both the writer and recovery. A record without context tokens keeps the
@@ -1175,8 +1239,9 @@ fn state_digest(input: StateDigestInput<'_>) -> String {
         reason,
         source,
         context_tokens,
+        prefix_epoch,
     } = input;
-    match context_tokens {
+    let base = match context_tokens {
         None => digest(
             b"bowline.routing.state.v1",
             &(
@@ -1206,6 +1271,10 @@ fn state_digest(input: StateDigestInput<'_>) -> String {
                 tokens,
             ),
         ),
+    };
+    match prefix_epoch {
+        Some(epoch) => digest(b"bowline.routing.state.prefix_epoch.v1", &(base, epoch)),
+        None => base,
     }
 }
 
@@ -1620,6 +1689,7 @@ fn validate_record(record: &StoredRecord, prior_state: &str) -> Result<(), Routi
         reason: record.reason,
         source: record.source,
         context_tokens: record.context_tokens,
+        prefix_epoch: record.prefix_epoch,
     });
     let expected_decision = digest(
         b"bowline.routing.decision.v1",
@@ -2175,6 +2245,7 @@ fn encode_snapshot(
     )?;
     for (task_ref, task) in tasks {
         let entry = SnapshotTask {
+            base_epoch: (task.base_epoch != 0).then_some(task.base_epoch),
             task_ref: task_ref.clone(),
             base_step: task.base_step,
             base_state: task.base_state.clone(),
@@ -2299,7 +2370,8 @@ fn validate_snapshot_task(entry: SnapshotTask) -> Result<TaskState, RoutingState
                     .is_none_or(|steps| steps < entry.base_step)
         }
     };
-    if !base_is_coherent
+    if (fresh && entry.base_epoch.is_some())
+        || !base_is_coherent
         || entry.records.is_empty()
         || entry.records.len() > MAX_RECENT_WINDOW
         || entry.records[0].task_ref != entry.task_ref
@@ -2307,6 +2379,8 @@ fn validate_snapshot_task(entry: SnapshotTask) -> Result<TaskState, RoutingState
         return Err(RoutingStateError::Corrupt);
     }
     let mut task = TaskState {
+        base_epoch: entry.base_epoch.unwrap_or_default(),
+        last_committed_prefix_epoch: entry.base_epoch.unwrap_or_default(),
         pruned: entry.pruned,
         ..TaskState::new(entry.base_step, &entry.base_state)
     };
@@ -2337,6 +2411,16 @@ fn accept_recovered_record(
         return Err(RoutingStateError::Corrupt);
     }
     validate_record(&record, task.last_state())?;
+    if let Some(epoch) = record.prefix_epoch {
+        let first = task.records.is_empty() && task.pruned.last_target.is_none();
+        if !first
+            && epoch != task.last_committed_prefix_epoch
+            && task.last_committed_prefix_epoch.checked_add(1) != Some(epoch)
+        {
+            return Err(RoutingStateError::Corrupt);
+        }
+        task.last_committed_prefix_epoch = epoch;
+    }
     task.records.push(record);
     Ok(())
 }
@@ -2648,6 +2732,7 @@ mod tests {
                 max_switches_per_task: max_switches,
                 min_dwell_steps: min_dwell,
                 max_switch_context_tokens: cap,
+                compaction_epoch_guard: None,
                 min_break_even_steps: None,
             }),
             ..profile()
@@ -2670,6 +2755,7 @@ mod tests {
             signals.to_vec(),
             RoutingDecisionSourceV3::TrustedImmediatePeer,
             context_tokens,
+            None,
         )
     }
 
@@ -2770,6 +2856,137 @@ mod tests {
             decide_context(&store, "task", 1, &profile(), &[RoutingSignal::Write], None)
                 .unwrap()
                 .replayed
+        );
+    }
+
+    fn epoch_step(
+        store: &RoutingStateStore,
+        id: u64,
+        epoch: Option<u64>,
+        signal: RoutingSignal,
+    ) -> Result<RoutingStoredDecision, RoutingStateError> {
+        let mut profile = guarded_profile(1, 1, Some(100));
+        profile.cache_guard.as_mut().unwrap().compaction_epoch_guard =
+            Some(bowline_core::routing::CompactionEpochGuard {
+                max_compacted_switch_context_tokens: 200,
+            });
+        store.decide_with_context(
+            "epoch",
+            id,
+            "sha256:route",
+            &profile,
+            vec![signal],
+            RoutingDecisionSourceV3::TrustedImmediatePeer,
+            Some(150),
+            epoch,
+        )
+    }
+
+    #[test]
+    fn epoch_commit_is_single_use_even_after_review_and_recovery() {
+        use RoutingSignal::{ReviewRequested, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let open = || RoutingStateStore::open(dir.path(), RoutingStateLimits::default()).unwrap();
+        let store = open();
+        assert_eq!(
+            epoch_step(&store, 1, Some(40), Write).unwrap().reason,
+            RoutingReason::DefaultCapable
+        );
+        assert_eq!(
+            epoch_step(&store, 2, Some(41), ReviewRequested)
+                .unwrap()
+                .reason,
+            RoutingReason::CurrentReviewRequested
+        );
+        let bytes = segment_bytes(dir.path());
+        for (id, epoch, signal) in [(2, 40, ReviewRequested), (3, 40, Write), (3, 43, Write)] {
+            assert_eq!(
+                epoch_step(&store, id, Some(epoch), signal),
+                Err(RoutingStateError::StepConflict)
+            );
+        }
+        assert_eq!(segment_bytes(dir.path()), bytes);
+        assert_eq!(
+            epoch_step(&store, 3, None, Write).unwrap().reason,
+            RoutingReason::SwitchContextTooLarge
+        );
+        drop(store);
+        let store = open();
+        assert!(
+            epoch_step(&store, 2, Some(41), ReviewRequested)
+                .unwrap()
+                .replayed
+        );
+        assert_eq!(
+            epoch_step(&store, 4, Some(41), Write).unwrap().reason,
+            RoutingReason::SwitchContextTooLarge
+        );
+        assert_eq!(
+            epoch_step(&store, 5, Some(42), Write).unwrap().reason,
+            RoutingReason::CompactionEpochProgress
+        );
+        assert_eq!(
+            epoch_step(&store, 6, Some(43), Write).unwrap().reason,
+            RoutingReason::SwitchContextTooLarge
+        );
+        assert_eq!(
+            epoch_step(&store, 7, Some(44), Write).unwrap().reason,
+            RoutingReason::SwitchBudgetExhausted
+        );
+    }
+
+    #[test]
+    fn epoch_baseline_resets_after_lru_or_ttl_eviction() {
+        for ttl in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let limits = compact_limits(4, 64 * 1024, 4);
+            set_test_now_unix_ms(1);
+            let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+            epoch_step(&store, 1, Some(u64::MAX), RoutingSignal::Write).unwrap();
+            assert_eq!(
+                epoch_step(&store, 2, Some(0), RoutingSignal::Write),
+                Err(RoutingStateError::StepConflict)
+            );
+            if ttl {
+                set_test_now_unix_ms(100_000_000);
+                store.compact_for_test().unwrap();
+            } else {
+                for name in ["b", "c", "d", "e"] {
+                    decide_write(&store, name, 1).unwrap();
+                }
+            }
+            assert_eq!(
+                epoch_step(&store, 2, Some(5), RoutingSignal::Write)
+                    .unwrap()
+                    .reason,
+                RoutingReason::DefaultCapable
+            );
+            assert_eq!(
+                epoch_step(&store, 3, Some(6), RoutingSignal::Write)
+                    .unwrap()
+                    .reason,
+                RoutingReason::CompactionEpochProgress
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_preserves_epoch_before_the_retained_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = compact_limits(4, 256 * 1024, 4);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        epoch_step(&store, 1, Some(9), RoutingSignal::Write).unwrap();
+        for id in 2..=129 {
+            epoch_step(&store, id, None, RoutingSignal::Write).unwrap();
+        }
+        store.compact_for_test().unwrap();
+        drop(store);
+        let store = RoutingStateStore::open(dir.path(), limits).unwrap();
+        assert_eq!(
+            epoch_step(&store, 130, Some(10), RoutingSignal::Write)
+                .unwrap()
+                .reason,
+            RoutingReason::CompactionEpochProgress
         );
     }
 
@@ -2973,6 +3190,7 @@ mod tests {
             state_digest: String::new(),
             decision_digest: String::new(),
             context_tokens: Some(1_000),
+            prefix_epoch: None,
         };
         let input = |tokens| StateDigestInput {
             prior_state: "empty",
@@ -2985,6 +3203,7 @@ mod tests {
             reason: record.reason,
             source: record.source,
             context_tokens: tokens,
+            prefix_epoch: None,
         };
         let sealed = StoredRecord {
             state_digest: state_digest(input(Some(1_000))),
@@ -4930,6 +5149,7 @@ mod tests {
                 reason: stored.reason,
                 source: stored.source,
                 context_tokens: stored.context_tokens,
+                prefix_epoch: stored.prefix_epoch,
             });
             stored.decision_digest = digest(
                 b"bowline.routing.decision.v1",
@@ -5399,6 +5619,7 @@ mod tests {
             reason: stored.reason,
             source: stored.source,
             context_tokens: stored.context_tokens,
+            prefix_epoch: stored.prefix_epoch,
         });
         stored.decision_digest = digest(
             b"bowline.routing.decision.v1",

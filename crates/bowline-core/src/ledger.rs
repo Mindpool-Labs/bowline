@@ -734,6 +734,8 @@ pub struct AuthorityOutcomeV2 {
     pub completion: CompletionStateV2,
     pub candidate_failure: Option<CandidateFailureClassV2>,
     pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_prompt_tokens: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub usage_source: UsageSource,
@@ -865,6 +867,11 @@ impl AuthorityOutcomeV2 {
                 .actuator_config_digest
                 .as_deref()
                 .is_some_and(|value| !valid_authority_digest(value))
+            || self.cached_prompt_tokens.is_some()
+                && (self.actual_dispatch != 1
+                    || self.completion != CompletionStateV2::Succeeded
+                    || self.usage_source != UsageSource::Observed
+                    || self.input_tokens.is_none())
             || self.actual_dispatch > 1
             || (self.input_tokens.is_some() != self.output_tokens.is_some()
                 && (self.completion != CompletionStateV2::Succeeded
@@ -1113,7 +1120,13 @@ impl AuthorityRecordV2 {
         }
         outcome.validate()?;
         Ok(Self::Outcome {
-            schema_version: if outcome.routing.is_some() { 3 } else { 2 },
+            schema_version: if outcome.cached_prompt_tokens.is_some() {
+                4
+            } else if outcome.routing.is_some() {
+                3
+            } else {
+                2
+            },
             sequence,
             outcome,
         })
@@ -1351,7 +1364,7 @@ fn validate_authority_run_structure_v2_inner(
 ) -> Result<AuthorityRunDiagnosticsV2, AuthorityRunValidationError> {
     let expected_records =
         u64::try_from(records.len()).map_err(|_| AuthorityRunValidationError::InvalidManifest)?;
-    if !matches!(manifest.schema_version, 2 | 3)
+    if !matches!(manifest.schema_version, 2..=4)
         || !manifest.clean_shutdown
         || !manifest.writer_healthy
         || manifest.writer_error.is_some()
@@ -1391,7 +1404,7 @@ fn validate_authority_run_structure_v2_inner(
                 if !matches!(*schema_version, 2 | 3)
                     || (*schema_version == 2 && decision.routing.is_some())
                     || (*schema_version == 3 && decision.routing.is_none())
-                    || (manifest.schema_version == 2 && *schema_version != 2)
+                    || *schema_version > manifest.schema_version
                     || decision.validate().is_err()
                 {
                     return Err(AuthorityRunValidationError::PairMismatch);
@@ -1412,10 +1425,11 @@ fn validate_authority_run_structure_v2_inner(
                 outcome,
                 ..
             } => {
-                if !matches!(*schema_version, 2 | 3)
+                if !matches!(*schema_version, 2..=4)
+                    || (*schema_version < 4 && outcome.cached_prompt_tokens.is_some())
                     || (*schema_version == 2 && outcome.routing.is_some())
                     || (*schema_version == 3 && outcome.routing.is_none())
-                    || (manifest.schema_version == 2 && *schema_version != 2)
+                    || *schema_version > manifest.schema_version
                     || outcome.validate().is_err()
                     || (!allow_cancelled && outcome.completion == CompletionStateV2::Cancelled)
                 {
@@ -1626,7 +1640,7 @@ impl AuthorityLedgerV2 {
         directory: &Path,
         manifest: &AuthorityRunManifestV2,
     ) -> Result<Vec<AuthorityRecordV2>, LedgerError> {
-        if !matches!(manifest.schema_version, 2 | 3)
+        if !matches!(manifest.schema_version, 2..=4)
             || !manifest.clean_shutdown
             || !manifest.writer_healthy
             || manifest.dropped != 0
@@ -2865,6 +2879,7 @@ mod tests {
             completion: CompletionStateV2::PreDispatchRejected,
             candidate_failure: None,
             status: None,
+            cached_prompt_tokens: None,
             input_tokens: None,
             output_tokens: None,
             usage_source: UsageSource::Missing,
@@ -2926,6 +2941,7 @@ mod tests {
             completion: CompletionStateV2::Succeeded,
             candidate_failure: None,
             status: Some(200),
+            cached_prompt_tokens: None,
             input_tokens: None,
             output_tokens: None,
             usage_source: UsageSource::Missing,

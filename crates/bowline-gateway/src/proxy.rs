@@ -1384,7 +1384,7 @@ async fn proxy_admitted_handler(
         .any(|network| network.contains(&peer.ip()));
     // Parse at the trusted boundary. The value is deliberately not part of shadow observations or
     // upstream forwarding; all `x-bowline-*` headers are stripped by `should_forward_header`.
-    let routing_metadata = resolve_routing_metadata(&headers, trusted_peer);
+    let routing_metadata = resolve_routing_metadata(&headers, trusted_peer).check_body(&body);
     let resolved_context = protocol
         .and_then(authority_protocol)
         .and_then(|authority_protocol| {
@@ -1637,6 +1637,16 @@ async fn controlled_enforcement_response(
         let (routing_store, routing_startup_unavailable) = runtime.routing_snapshot();
         let mut advisory_window = None;
         let selected = match (routing_metadata, routing_store.as_ref()) {
+            // Legacy requests may ignore malformed context only on uncapped routes.
+            (RoutingMetadataResolution::Valid(metadata), _)
+                if metadata.context_tokens.is_none()
+                    && headers.contains_key(crate::identity::CONTEXT_TOKENS_HEADER)
+                    && profile
+                        .cache_guard
+                        .is_some_and(|guard| guard.max_switch_context_tokens.is_some()) =>
+            {
+                Err(bowline_core::ledger::RoutingUnavailableCauseV3::MalformedMetadata)
+            }
             (RoutingMetadataResolution::Valid(metadata), Some(store)) => {
                 let Some(route_digest) = runtime.validated.route_digest(&route.route_id) else {
                     return Some(evidence_unavailable_response());
@@ -1650,6 +1660,7 @@ async fn controlled_enforcement_response(
                         metadata.signals.clone(),
                         bowline_core::ledger::RoutingDecisionSourceV3::TrustedImmediatePeer,
                         metadata.context_tokens,
+                        metadata.prefix_epoch,
                     )
                     .map_err(|error| {
                         error.unavailable_cause().unwrap_or(
@@ -2225,6 +2236,7 @@ async fn dispatch_pre_authorized_target(
                 completion: CompletionStateV2::Local,
                 candidate_failure: None,
                 status: None,
+                cached_prompt_tokens: None,
                 input_tokens: None,
                 output_tokens: None,
                 usage_source: UsageSource::Missing,
@@ -2266,6 +2278,7 @@ async fn dispatch_pre_authorized_target(
                         completion: CompletionStateV2::Failed,
                         candidate_failure: None,
                         status: None,
+                        cached_prompt_tokens: None,
                         input_tokens: None,
                         output_tokens: None,
                         usage_source: UsageSource::Missing,
@@ -2415,6 +2428,7 @@ async fn dispatch_pre_authorized_target(
                         completion: CompletionStateV2::Failed,
                         candidate_failure: Some(class),
                         status: None,
+                        cached_prompt_tokens: None,
                         input_tokens: None,
                         output_tokens: None,
                         usage_source: UsageSource::Missing,
@@ -2562,13 +2576,9 @@ fn prepare_shadow(
             .iter()
             .any(|network| network.contains(&ip))
     });
-    let mut trusted_headers = headers.clone();
+    let trusted_headers = crate::identity::trusted_headers(headers, trusted);
     let untrusted_identity_headers = !trusted
         && (headers.contains_key("x-bowline-app") || headers.contains_key("x-bowline-task-class"));
-    if !trusted {
-        trusted_headers.remove("x-bowline-app");
-        trusted_headers.remove("x-bowline-task-class");
-    }
     if untrusted_identity_headers {
         if let RecordingWriter::Managed(writer) = &recording.writer {
             let _ = writer.health().run().increment_untrusted_identity_headers();
@@ -2961,6 +2971,7 @@ async fn append_authority_terminal(
         }
     } else {
         UsageFacts {
+            cached_prompt_tokens: None,
             input_tokens: None,
             output_tokens: None,
             source: UsageSource::Missing,
@@ -2999,6 +3010,7 @@ async fn append_authority_terminal(
         completion,
         candidate_failure,
         status: Some(pending.status),
+        cached_prompt_tokens: usage.cached_prompt_tokens,
         input_tokens,
         output_tokens,
         usage_source,
